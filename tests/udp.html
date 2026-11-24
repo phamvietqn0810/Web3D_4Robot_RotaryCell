@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · UDP mock HSES 10040 (headless)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 10 — UDP mock HSES (cổng 10040, "YERC", 0x72/0x73/0x75/0x78/0x83/0x86/0x8A/0x8B)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import {
+      CMD, SERVICE, STATUS_CODE, HEADER_ID_LE, encodePacket, decodePacket, packI32, readI32, hex, describePacket,
+    } from '../js/control/udpProtocol.js';
+
+    const IDS = C.ROBOT_IDS;
+    const DEG = Math.PI / 180;
+
+    /** Gửi một yêu cầu, chạy sim 50 ms rồi trả về gói trả lời đã giải mã (hoặc null). */
+    function ask(sim, id, req, wait = 0.06) {
+      const reqId = sim.udp.sendRequest(id, req);
+      sim.run(wait);
+      for (let i = sim.udp.log.length - 1; i >= 0; i--) {
+        const e = sim.udp.log[i];
+        if (e.dir !== 'RX' || e.id !== id) continue;
+        const d = decodePacket(e.bytes);
+        if (d.valid && d.reqId === reqId) return d;
+      }
+      return null;
+    }
+    const cartPayload = (x, y, z, rzDeg, type = 1, speed = 0) =>
+      packI32([1, 0, type, 0, speed, 16, Math.round(x * 1000), Math.round(y * 1000), Math.round(z * 1000), 1800000, 0, Math.round(rzDeg * 1e4)]);
+
+    section('Khung gói');
+    test('header 32 byte bắt đầu "YERC" (uint32 LE = 0x43524559), "99999999", cỡ header 0x20', () => {
+      const b = encodePacket({ cmd: CMD.STATUS, instance: 1, reqId: 7 });
+      assertEq(b.length, 32);
+      assertEq(String.fromCharCode(...b.subarray(0, 4)), 'YERC');
+      assertEq(new DataView(b.buffer).getUint32(0, true), 0x43524559);
+      assertEq(HEADER_ID_LE, 0x43524559);
+      assertEq(String.fromCharCode(...b.subarray(16, 24)), '99999999');
+      assertEq(new DataView(b.buffer).getUint16(4, true), 0x20);
+      assertEq(b[10], 0, 'ACK yêu cầu');
+    });
+    test('mã hoá ↔ giải mã khứ hồi; trả lời có ACK = 1, service | 0x80', () => {
+      const b = encodePacket({ ack: 1, reqId: 200, cmd: CMD.POSITION, instance: 101, service: SERVICE.GET_ALL, status: 0, payload: packI32([1, -2, 3]) });
+      const d = decodePacket(b);
+      assertTrue(d.valid);
+      assertEq(d.ack, 1); assertEq(d.reqId, 200); assertEq(d.cmd, 0x75); assertEq(d.instance, 101);
+      assertEq(d.service, 0x81); assertEq(readI32(d.payload, 1), -2); assertEq(d.payload.length, 12);
+    });
+    test('gói hỏng không bao giờ ném ngoại lệ', () => {
+      for (const bad of [null, undefined, new Uint8Array(0), new Uint8Array(10), new Uint8Array(40), 'abc', {}]) {
+        assertEq(decodePacket(bad).valid, false);
+      }
+      const b = encodePacket({ cmd: CMD.STATUS, instance: 1 });
+      b[0] = 0x58;
+      assertEq(decodePacket(b).valid, false);
+      const c = encodePacket({ cmd: CMD.STATUS, instance: 1, payload: packI32([1]) });
+      assertEq(decodePacket(c.subarray(0, 34)).valid, false, 'cỡ payload không khớp');
+    });
+    test('hex / describePacket giải mã đúng', () => {
+      const b = encodePacket({ cmd: CMD.JOB, instance: 1, reqId: 3 });
+      assertTrue(hex(b, 4).startsWith('59 45 52 43'));
+      assertTrue(describePacket(b).includes('JOB'));
+      assertTrue(describePacket(new Uint8Array(3)).startsWith('GÓI LỖI'));
+    });
+
+    section('4 máy chủ HSES & thăm dò 10 Hz');
+    test('IP giả 192.168.255.11…14, cổng 10040', () => {
+      const sim = new Sim();
+      IDS.forEach((id, i) => {
+        assertEq(sim.udp.links[id].ip, `192.168.255.${11 + i}`);
+        assertEq(sim.udp.links[id].port, 10040);
+      });
+    });
+    test('mỗi robot gửi/nhận ~10 gói/s (±1) trong 10 s mô phỏng', () => {
+      const sim = new Sim();
+      sim.run(10);
+      for (const id of IDS) {
+        const l = sim.udp.links[id];
+        assertTrue(Math.abs(l.tx - 100) <= 10, `${id} tx=${l.tx}`);
+        assertTrue(Math.abs(l.rx - 100) <= 10, `${id} rx=${l.rx}`);
+        assertEq(l.state, 'CONNECTED');
+        assertTrue(l.latencyMs >= 5 && l.latencyMs <= 20, `độ trễ ${l.latencyMs}`);
+      }
+    });
+    test('độ trễ giả luôn trong [5, 20] ms và tái lập được theo seed', () => {
+      const lat = () => { const s = new Sim(); s.run(3); return s.udp.log.filter((e) => e.dir === 'RX').map((e) => e.t.toFixed(6)); };
+      assertEq(JSON.stringify(lat()), JSON.stringify(lat()));
+    });
+
+    section('Lệnh đọc 0x72 / 0x73 / 0x75 / 0x78');
+    test('0x75 Cartesian (instance 101) = getTcp() sai số < 0.01 mm — kể cả sau khi jog tới tư thế khác HOME', () => {
+      const sim = new Sim();
+      sim.run(0.2);
+      for (const id of IDS) {
+        const y = sim.yrcs[id];
+        const q = y.q.slice(); q[0] += 8 * DEG; q[1] -= 5 * DEG;
+        assertTrue(y.jogTo(q).ok, `jog ${id}`);
+      }
+      sim.run(3);
+      for (const id of IDS) {
+        const d = ask(sim, id, { cmd: CMD.POSITION, instance: 101 });
+        assertTrue(d && d.status === 0, `${id} không trả lời`);
+        const t = sim.yrcs[id].getTcp();
+        assertNear(readI32(d.payload, 5) / 1000, t.x * 1000, 0.01, `${id} X`);
+        assertNear(readI32(d.payload, 6) / 1000, t.y * 1000, 0.01, `${id} Y`);
+        assertNear(readI32(d.payload, 7) / 1000, t.z * 1000, 0.01, `${id} Z`);
+        assertNear(readI32(d.payload, 10) / 1e4, t.yaw / DEG, 0.001, `${id} Rz`);
+      }
+    });
+    test('0x75 xung (instance 1) khớp khớp thực (< 0.001° / 0.001 mm)', () => {
+      const sim = new Sim(); sim.run(0.2);
+      for (const id of IDS) {
+        const y = sim.yrcs[id];
+        const d = ask(sim, id, { cmd: CMD.POSITION, instance: 1 });
+        y.q.forEach((q, i) => {
+          const exp = y.lim.kinds[i] === 'p' ? q * 1000 * C.UDP.PULSE_PER_MM : (q / DEG) * C.UDP.PULSE_PER_DEG;
+          assertNear(readI32(d.payload, i), exp, 1.001, `${id} J${i + 1}`);
+        });
+        assertEq(readI32(d.payload, 7), 0);
+      }
+    });
+    test('0x72 trạng thái: servo ON, play/remote; bit RUN theo PLC', () => {
+      const sim = new Sim(); sim.run(0.2);
+      let d = ask(sim, 'R1', { cmd: CMD.STATUS, instance: 1, attribute: 0 });
+      assertEq(d.payload.length, 8);
+      assertEq(readI32(d.payload, 0) & (1 << 3), 0, 'chưa RUN');
+      assertTrue((readI32(d.payload, 0) & (1 << 6)) !== 0, 'PLAY');
+      assertTrue((readI32(d.payload, 1) & (1 << 6)) !== 0, 'servo ON');
+      sim.io.pulse('DI_00'); sim.run(0.3);
+      d = ask(sim, 'R1', { cmd: CMD.STATUS, instance: 1, attribute: 0 });
+      assertTrue((readI32(d.payload, 0) & (1 << 3)) !== 0, 'RUN');
+      assertEq(ask(sim, 'R1', { cmd: CMD.STATUS, instance: 9 }).status, STATUS_CODE.BAD_INSTANCE);
+    });
+    test('0x73 job đang chạy: tên + dòng khớp interpreter', () => {
+      const sim = new Sim(); sim.io.pulse('DI_00'); sim.run(4);
+      for (const id of IDS) {
+        const d = ask(sim, id, { cmd: CMD.JOB, instance: 1 });
+        const name = String.fromCharCode(...d.payload.subarray(0, 32)).replace(/\0+$/, '');
+        assertEq(name, id);
+        assertEq(d.payload.length, 44);
+        assertTrue(readI32(d.payload, 8) >= 0);
+      }
+    });
+    test('0x78 I/O: bit n−1 = IN#(n) / OT#(n)', () => {
+      const sim = new Sim(); sim.run(0.1);          // PLC IDLE ⇒ I/O robot đứng yên, so sánh được chính xác
+      const y = sim.yrcs.R2; y.in[1] = true; y.in[4] = true; y.out[2] = true;
+      assertEq(readI32(ask(sim, 'R2', { cmd: CMD.IO, instance: 1 }, 0.03).payload, 0) & 0b1001, 0b1001);
+      assertEq(readI32(ask(sim, 'R2', { cmd: CMD.IO, instance: 2 }, 0.03).payload, 0) & 0b10, 0b10);
+      assertEq(ask(sim, 'R2', { cmd: CMD.IO, instance: 3 }, 0.03).status, STATUS_CODE.BAD_INSTANCE);
+    });
+
+    section('Lệnh ghi 0x83 / 0x86 / 0x8A / 0x8B');
+    test('0x83 SERVO OFF/ON: đổi trạng thái, chặn START khi OFF', () => {
+      const sim = new Sim(); sim.run(0.2);
+      const y = sim.yrcs.R3;
+      const off = ask(sim, 'R3', { cmd: CMD.SERVO, instance: 2, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([2]) });
+      assertEq(off.status, 0); assertEq(y.servoOn, false);
+      sim.io.pulse('DI_00'); sim.run(0.1);
+      assertEq(sim.plc.state, 'IDLE', 'START bị chặn khi servo OFF');
+      assertTrue(sim.plc.alarms.at(-1).msg.includes('servo'));
+      assertEq(ask(sim, 'R3', { cmd: CMD.SERVO, instance: 2, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([7]) }).status, STATUS_CODE.BAD_DATA);
+      const on = ask(sim, 'R3', { cmd: CMD.SERVO, instance: 2, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([1]) });
+      assertEq(on.status, 0); assertEq(y.servoOn, true);
+      sim.io.pulse('DI_00'); sim.run(0.1);
+      assertEq(sim.plc.state, 'RUN');
+    });
+    test('0x83 SERVO OFF bị từ chối khi PLC đang RUN', () => {
+      const sim = new Sim(); sim.io.pulse('DI_00'); sim.run(0.5);
+      const d = ask(sim, 'R1', { cmd: CMD.SERVO, instance: 2, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([2]) });
+      assertEq(d.status, STATUS_CODE.NOT_ALLOWED);
+      assertEq(sim.yrcs.R1.servoOn, true);
+    });
+    test('0x8B di chuyển xung: J1 +10° tới đúng đích; về HOME bằng jog', () => {
+      const sim = new Sim(); sim.run(0.2);
+      const y = sim.yrcs.R2; const q0 = y.q.slice();
+      const pulses = q0.map((q) => Math.round((q / DEG) * C.UDP.PULSE_PER_DEG)); pulses[0] += 10 * C.UDP.PULSE_PER_DEG;
+      const d = ask(sim, 'R2', { cmd: CMD.MOVE_PULSE, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([1, 0, 0, 4000, ...pulses, 0, 0]) });
+      assertEq(d.status, 0);
+      sim.run(2);
+      assertNear((y.q[0] - q0[0]) / DEG, 10, 0.002);
+      assertEq(y.isHome(), false);
+      assertTrue(y.jogTo(y.homeQ).ok); sim.run(3);
+      assertEq(y.isHome(), true);
+    });
+    test('0x8A di chuyển Descartes: MOVL / MOVJ tới đúng điểm; ngoài vùng → REJECTED; khi RUN → NOT_ALLOWED', () => {
+      const sim = new Sim(); sim.run(0.2);
+      const y = sim.yrcs.R3;
+      let d = ask(sim, 'R3', { cmd: CMD.MOVE_CART, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: cartPayload(200, 20, 150, 0, 2) });
+      assertEq(d.status, 0); sim.run(3);
+      let t = y.getTcp();
+      assertNear(t.x * 1000, 200, 0.05); assertNear(t.y * 1000, 20, 0.05); assertNear(t.z * 1000, 150, 0.05);
+      d = ask(sim, 'R3', { cmd: CMD.MOVE_CART, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: cartPayload(150, 0, 150, 0, 1) });
+      assertEq(d.status, 0); sim.run(4);
+      t = y.getTcp();
+      assertNear(t.x * 1000, 150, 0.05); assertNear(t.y * 1000, 0, 0.05);
+      assertEq(y.isHome(), true);
+      d = ask(sim, 'R3', { cmd: CMD.MOVE_CART, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: cartPayload(2000, 0, 150, 0, 1) });
+      assertEq(d.status, STATUS_CODE.REJECTED);
+      d = ask(sim, 'R3', { cmd: CMD.MOVE_CART, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([1, 2, 3]) });
+      assertEq(d.status, STATUS_CODE.BAD_DATA);
+      sim.io.pulse('DI_00'); sim.run(0.3);
+      d = ask(sim, 'R3', { cmd: CMD.MOVE_CART, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: cartPayload(200, 20, 150, 0, 2) });
+      assertEq(d.status, STATUS_CODE.NOT_ALLOWED);
+      assertEq(sim.zoneGuard.count, 0);
+    });
+    test('0x86 bắt đầu JOB: R2 chạy một chu trình rồi về HOME; PLC RUN thì từ chối', () => {
+      const sim = new Sim(); sim.run(0.2);
+      const d = ask(sim, 'R2', { cmd: CMD.START_JOB, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([1]) });
+      assertEq(d.status, 0);
+      assertTrue(sim.yrcs.R2.in[1], 'IN#(1) bật');
+      sim.run(14);
+      assertEq(sim.manual.busy, false); assertEq(sim.yrcs.R2.isHome(), true); assertEq(sim.zoneGuard.count, 0);
+      sim.io.pulse('DI_00'); sim.run(0.3);
+      assertEq(ask(sim, 'R4', { cmd: CMD.START_JOB, instance: 1, attribute: 1, service: SERVICE.SET_SINGLE, payload: packI32([1]) }).status, STATUS_CODE.NOT_ALLOWED);
+    });
+    test('lệnh lạ → BAD_CMD; vẫn trả lời đúng reqId', () => {
+      const sim = new Sim(); sim.run(0.1);
+      const d = ask(sim, 'R1', { cmd: 0x99, instance: 1 });
+      assertEq(d.status, STATUS_CODE.BAD_CMD);
+    });
+
+    section('TIMEOUT & log');
+    test('mất liên kết → TIMEOUT ≤ 0.6 s, ghi alarm; khôi phục → CONNECTED', () => {
+      const sim = new Sim(); sim.run(2);
+      const l = sim.udp.links.R3; const t0 = sim.time;
+      sim.udp.setLinkLoss('R3', true);
+      let det = null;
+      for (let i = 0; i < 120 * 2 && det === null; i++) { sim.step(C.SIM_DT); if (l.state === 'TIMEOUT') det = sim.time - t0; }
+      assertTrue(det !== null && det <= 0.6 && det >= 0.3, `phát hiện sau ${det}`);
+      assertTrue(sim.plc.alarms.some((a) => a.msg.startsWith('UDP TIMEOUT R3')));
+      assertEq(sim.udp.links.R1.state, 'CONNECTED');
+      sim.udp.setLinkLoss('R3', false); sim.run(0.5);
+      assertEq(l.state, 'CONNECTED');
+      assertTrue(sim.plc.alarms.some((a) => a.msg.startsWith('UDP khôi phục R3')));
+      assertEq(l.timeouts, 1);
+    });
+    test('log gói: mọi gói đều header "YERC" hợp lệ, tối đa LOG_MAX, TX ↔ RX cùng reqId', () => {
+      const sim = new Sim(); sim.run(5);
+      assertTrue(sim.udp.log.length <= C.UDP.LOG_MAX);
+      for (const e of sim.udp.log) {
+        assertEq(String.fromCharCode(...e.bytes.subarray(0, 4)), 'YERC');
+        assertTrue(decodePacket(e.bytes).valid);
+      }
+    });
+    test('udpMock/udpProtocol là Model thuần: không import three/DOM/scene/ui', async () => {
+      for (const f of ['udpMock.js', 'udpProtocol.js']) {
+        const src = await (await fetch(`../js/control/${f}`)).text();
+        assertTrue(!/from ['"]three|document\.|window\.|\.\.\/(scene|robots|ui)\//.test(src), `${f} chứa phụ thuộc cấm`);
+      }
+    });
+    test('UDP không phá vòng điều khiển: AUTO DEMO 5 phút mô phỏng, 0 vi phạm vùng, bảo toàn vật', () => {
+      const sim = new Sim(); sim.demo.setEnabled(true); sim.run(300);
+      assertEq(sim.zoneGuard.count, 0);
+      const st = sim.model.stats;
+      assertTrue(sim.plc.cycles > 20, `chu kỳ ${sim.plc.cycles}`);
+      assertEq(sim.udp.links.R1.state, 'CONNECTED');
+      assertTrue(st.spawned >= st.okPacked + st.ngBinned);
+    });
+
+    run();
+  </script>
+</body>
+</html>

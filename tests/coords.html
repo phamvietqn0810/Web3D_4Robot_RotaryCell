@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · coords / rng / vòng lặp / config</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 1 — coords · rng · vòng lặp · config</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import {
+      rToT, tToR, rToTxyz, tToRxyz, M_R2T, det3, quatRtoT, yawRtoT, DEG, MM,
+    } from '../js/utils/coords.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { FixedStepper } from '../js/utils/fixedStepper.js';
+    import { wrapAngle, aabbGap } from '../js/utils/math.js';
+    import * as C from '../js/config.js';
+
+    section('Hệ trục (CLAUDE.md §3)');
+
+    test('rToT: trục X/Y/Z robot → Three', () => {
+      const a = rToT(1000, 0, 0); assertNear(a.x, 1); assertNear(a.y, 0); assertNear(a.z, 0);
+      const b = rToT(0, 1000, 0); assertNear(b.x, 0); assertNear(b.y, 0); assertNear(b.z, -1);
+      const c = rToT(0, 0, 1000); assertNear(c.x, 0); assertNear(c.y, 1); assertNear(c.z, 0);
+    });
+
+    test('det(M) = +1 (không phản xạ gương)', () => assertNear(det3(M_R2T), 1, 1e-12));
+
+    test('khứ hồi tToR(rToT(v)) < 1e-9 trên 1000 vector', () => {
+      const rng = new Rng(7);
+      let worst = 0;
+      for (let i = 0; i < 1000; i++) {
+        const x = rng.range(-3000, 3000), y = rng.range(-3000, 3000), z = rng.range(0, 2000);
+        const r = tToR(rToT(x, y, z));
+        worst = Math.max(worst, Math.abs(r.x_mm - x), Math.abs(r.y_mm - y), Math.abs(r.z_mm - z));
+        const p = tToRxyz(...Object.values(rToTxyz(x, y, z)));
+        worst = Math.max(worst, Math.abs(p.x_mm - x), Math.abs(p.y_mm - y), Math.abs(p.z_mm - z));
+      }
+      assertTrue(worst < 1e-9, `sai số lớn nhất ${worst}`);
+    });
+
+    test('rToTxyz không sinh −0', () => {
+      const p = rToTxyz(0, 0, 0);
+      assertTrue(Object.is(p.z, 0), 'z phải là +0');
+    });
+
+    test('yaw φ → rotation.y đưa điểm BF (0.4,0) tới đúng vị trí thế giới', () => {
+      for (const [bx, by, phi] of [[0, 700, -90], [-660, 340, -27.2579], [700, 0, 180], [0, -800, 90]]) {
+        const base = new THREE.Group();
+        base.position.copy(rToT(bx, by, 800));
+        base.rotation.y = yawRtoT(phi);
+        const zUp = new THREE.Group();
+        zUp.rotation.x = -Math.PI / 2; // nhóm Z-up
+        base.add(zUp);
+        const probe = new THREE.Object3D();
+        probe.position.set(0.4, 0.05, 0.1); // toạ độ Z-up cục bộ (X=0.4, Y=0.05, Z=0.1)
+        zUp.add(probe);
+        base.updateMatrixWorld(true);
+        const got = probe.getWorldPosition(new THREE.Vector3());
+
+        const c = Math.cos(phi * DEG), s = Math.sin(phi * DEG);
+        const X = bx + (c * 400 - s * 50), Y = by + (s * 400 + c * 50);
+        const want = rToT(X, Y, 800 + 100);
+        assertNear(got.x, want.x, 1e-9, `φ=${phi} x`);
+        assertNear(got.y, want.y, 1e-9, `φ=${phi} y`);
+        assertNear(got.z, want.z, 1e-9, `φ=${phi} z`);
+      }
+    });
+
+    test('quaternion robot → Three: quay +90° quanh Z_robot ≡ quay +90° quanh Y_Three', () => {
+      const qr = { x: 0, y: 0, z: Math.SQRT1_2, w: Math.SQRT1_2 };
+      const qt = quatRtoT(qr);
+      const v = new THREE.Vector3(1, 0, 0).applyQuaternion(qt); // X_robot quay → +Y_robot = −Z_Three
+      assertNear(v.x, 0, 1e-12); assertNear(v.y, 0, 1e-12); assertNear(v.z, -1, 1e-12);
+    });
+
+    test('mâm: Tây (−0.30,0,0) với rotation.y = −π/2 → Bắc (0,0,−0.30)', () => {
+      const o = new THREE.Object3D();
+      const w = new THREE.Object3D();
+      w.position.set(-0.30, 0, 0);
+      o.add(w);
+      o.rotation.y = -Math.PI / 2;
+      o.updateMatrixWorld(true);
+      const p = w.getWorldPosition(new THREE.Vector3());
+      assertNear(p.x, 0, 1e-12); assertNear(p.z, -0.30, 1e-12);
+    });
+
+    test('mâm: 4 lần index (snap) quay về điểm ban đầu < 1e-12', () => {
+      const o = new THREE.Object3D();
+      const w = new THREE.Object3D();
+      w.position.set(-0.30, 0, 0);
+      o.add(w);
+      for (let n = 0; n <= 1000; n++) {
+        const k = n % 4;
+        o.rotation.y = k === 0 ? 0 : -k * Math.PI / 2;
+        o.updateMatrixWorld(true);
+        const p = w.getWorldPosition(new THREE.Vector3());
+        const wantStation = [[-0.30, 0], [0, -0.30], [0.30, 0], [0, 0.30]][k];
+        assertNear(p.x, wantStation[0], 1e-12, `n=${n}`);
+        assertNear(p.z, wantStation[1], 1e-12, `n=${n}`);
+      }
+    });
+
+    section('PRNG có seed');
+
+    test('cùng seed → cùng dãy', () => {
+      const a = new Rng(42), b = new Rng(42);
+      for (let i = 0; i < 500; i++) assertEq(a.next(), b.next(), `i=${i}`);
+      const c = new Rng(43);
+      assertTrue(new Rng(42).next() !== c.next(), 'seed khác phải khác dãy');
+    });
+
+    test('10 000 mẫu: tỷ lệ NG (p=0.15) ∈ [14 %, 16 %]', () => {
+      const r = new Rng(C.NG_RATE === 0.15 ? 42 : 0);
+      let ng = 0;
+      for (let i = 0; i < 10000; i++) if (r.chance(C.NG_RATE)) ng++;
+      assertTrue(ng >= 1400 && ng <= 1600, `NG = ${ng}`);
+    });
+
+    section('Vòng lặp bước cố định');
+
+    test('simSpeed=3, dt=16 ms → 5–6 bước/khung', () => {
+      const s = new FixedStepper({ speed: 3 });
+      let total = 0;
+      for (let i = 0; i < 600; i++) {
+        const n = s.advance(0.016, () => {});
+        assertTrue(n === 5 || n === 6, `khung ${i}: ${n} bước`);
+        total += n;
+      }
+      assertNear(total, (600 * 0.016 * 3) / C.SIM_DT, 1.5, 'tổng số bước');
+    });
+
+    test('dt_real=1 s → ≤ 8 bước (không xoáy chết)', () => {
+      for (const sp of [1, 3]) {
+        const s = new FixedStepper({ speed: sp });
+        const n = s.advance(1.0, () => {});
+        assertTrue(n <= 8, `speed ${sp}: ${n} bước`);
+        assertTrue(s.acc < s.dt, 'phần dư phải được xả');
+      }
+    });
+
+    test('simSpeed=0.2 → ~0.4 bước/khung tích lũy đúng', () => {
+      const s = new FixedStepper({ speed: 0.2 });
+      let total = 0;
+      for (let i = 0; i < 1000; i++) total += s.advance(0.016, () => {});
+      assertNear(total, (1000 * 0.016 * 0.2) / C.SIM_DT, 1.5);
+      assertNear(total / 1000, 0.384, 0.01);
+    });
+
+    test('speed được kẹp [0.2, 3.0] và làm tròn bước 0.1', () => {
+      const s = new FixedStepper();
+      s.speed = 5; assertEq(s.speed, 3.0);
+      s.speed = 0.05; assertEq(s.speed, 0.2);
+      s.speed = 1.234; assertEq(s.speed, 1.2);
+    });
+
+    section('config.js khớp CLAUDE.md §4');
+
+    test('đủ 4 trạm, 4 robot, 4 vùng, 4 ô thùng, 6 camera', () => {
+      assertEq(C.STATIONS.length, 4); assertEq(C.ROBOT_IDS.length, 4); assertEq(C.ZONES.length, 4);
+      assertEq(C.CARTON_SLOT_OFFSETS.length, 4); assertEq(C.CAMERA_PRESETS.length, 6);
+    });
+
+    test('≥ 20 giá trị mẫu khớp bảng §4', () => {
+      const S = (id) => C.stationPoint(id);
+      const rows = [
+        ['WORK_Y', C.WORK_Y, 0.80], ['DECK_TOP_Y', C.DECK_TOP_Y, 0.78], ['SIM_DT', C.SIM_DT, 1 / 120],
+        ['TABLE.radius', C.TABLE.radius, 0.42], ['TABLE.pitch', C.TABLE.pitchRadius, 0.30],
+        ['S1.x', S('S1').x, -0.30], ['S1.z', S('S1').z, 0], ['S2.x', S('S2').x, 0], ['S2.z', S('S2').z, -0.30],
+        ['S3.x', S('S3').x, 0.30], ['S3.z', S('S3').z, 0], ['S4.x', S('S4').x, 0], ['S4.z', S('S4').z, 0.30],
+        ['P1.x', C.INFEED.p1.x, -1.00], ['sensorX', C.INFEED.sensorX, -0.97], ['BIN.x', C.FIXTURES.bin.x, -1.05],
+        ['BIN.z', C.FIXTURES.bin.z, -0.40], ['LP.x', C.FIXTURES.lidMagazine.x, 0.36], ['LP.z', C.FIXTURES.lidMagazine.z, -0.70],
+        ['C4.x', C.OUTFEED.c4.x, 0.40], ['C4.z', C.OUTFEED.c4.z, 1.10],
+        ['R1.base.x', C.ROBOTS.R1.base.x, -0.66], ['R1.base.z', C.ROBOTS.R1.base.z, -0.34], ['R1.yaw', C.ROBOTS.R1.yawDeg, -27.26, 0.01],
+        ['R2.base.z', C.ROBOTS.R2.base.z, -0.70], ['R2.yaw', C.ROBOTS.R2.yawDeg, -90],
+        ['R3.base.x', C.ROBOTS.R3.base.x, 0.70], ['R3.yaw', C.ROBOTS.R3.yawDeg, 180],
+        ['R4.base.z', C.ROBOTS.R4.base.z, 0.80], ['R4.yaw', C.ROBOTS.R4.yawDeg, 90],
+        ['R1.reach', C.ROBOTS.R1.spec.reach, 0.60], ['R2.reach', C.ROBOTS.R2.spec.reach, 0.50], ['R4.reach', C.ROBOTS.R4.spec.reach, 0.85],
+        ['Z1.xMax', C.zoneOf('R1').xMax, -0.18], ['Z2.zMax', C.zoneOf('R2').zMax, -0.20],
+        ['Z3.xMin', C.zoneOf('R3').xMin, 0.14], ['Z4.zMin', C.zoneOf('R4').zMin, 0.20],
+        ['slot0.x', C.cartonSlot(0).x, 0.365], ['slot0.z', C.cartonSlot(0).z, 1.065],
+        ['slot3.x', C.cartonSlot(3).x, 0.435], ['slot3.z', C.cartonSlot(3).z, 1.135],
+      ];
+      assertTrue(rows.length >= 20);
+      for (const [name, got, want, tol = 1e-9] of rows) assertNear(got, want, tol, name);
+    });
+
+    test('Base Frame: điểm làm việc khớp bảng §4.5 (±0.2 mm)', () => {
+      const bf = (rid, pid) => {
+        const p = C.workPoints(rid).find((q) => q.id === pid);
+        return C.worldToBf(rid, p.x, C.WORK_Y + p.zBF_mm * MM, p.z);
+      };
+      const rows = [
+        ['R1', 'P1', -146.5, -457.9], ['R1', 'S1', 475.7, -137.4], ['R1', 'BIN', -374.2, -125.3],
+        ['R2', 'LP', 0, 360], ['R2', 'S2', 400, 0],
+        ['R3', 'S3', 400, 0], ['R3', 'C1', 422, -22], ['R3', 'C2', 378, -22], ['R3', 'C3', 378, 22], ['R3', 'C4c', 422, 22],
+        ['R4', 'S4', 500, 0], ['R4', 'C4', -300, -400],
+        ['R4', 'K0', -265, -365], ['R4', 'K1', -265, -435], ['R4', 'K2', -335, -365], ['R4', 'K3', -335, -435],
+      ];
+      for (const [rid, pid, x, y] of rows) {
+        const g = bf(rid, pid);
+        assertNear(g.x_mm, x, 0.2, `${rid}:${pid} x`);
+        assertNear(g.y_mm, y, 0.2, `${rid}:${pid} y`);
+      }
+    });
+
+    test('Base Frame: bfToWorld ∘ worldToBf là phép đồng nhất', () => {
+      for (const id of C.ROBOT_IDS) {
+        const w = C.bfToWorld(id, 123.4, -56.7, 89.0);
+        const b = C.worldToBf(id, w.x, w.y, w.z);
+        assertNear(b.x_mm, 123.4, 1e-9); assertNear(b.y_mm, -56.7, 1e-9); assertNear(b.z_mm, 89.0, 1e-9);
+      }
+    });
+
+    test('Base Frame: +X_BF của mỗi robot hướng đúng về tâm mâm', () => {
+      for (const id of C.ROBOT_IDS) {
+        const a = C.bfToWorld(id, 0, 0, 0), b = C.bfToWorld(id, 100, 0, 0);
+        const dx = b.x - a.x, dz = b.z - a.z; // hướng +X_BF (chuẩn hoá)
+        const cx = -a.x, cz = -a.z;
+        const len = Math.hypot(cx, cz);
+        const dot = (dx * cx + dz * cz) / (Math.hypot(dx, dz) * len);
+        assertNear(dot, 1, 1e-9, id);
+      }
+    });
+
+    test('checkLayout() không có lỗi; aabbGap quy ước đúng', () => {
+      assertEq(C.checkLayout().length, 0, C.checkLayout().join('; '));
+      assertTrue(aabbGap({ xMin: 0, xMax: 1, zMin: 0, zMax: 1 }, { xMin: 0.5, xMax: 2, zMin: 0.5, zMax: 2 }) < 0);
+      assertNear(aabbGap({ xMin: 0, xMax: 1, zMin: 0, zMax: 1 }, { xMin: 1.2, xMax: 2, zMin: 0, zMax: 1 }), 0.2, 1e-12);
+    });
+
+    test('wrapAngle', () => {
+      assertNear(wrapAngle(-2 * Math.PI), 0, 1e-12);
+      assertNear(wrapAngle(3 * Math.PI), Math.PI, 1e-12);
+    });
+
+    await run();
+  </script>
+</body>
+</html>

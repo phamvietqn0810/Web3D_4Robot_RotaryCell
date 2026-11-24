@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · bố cục, mâm xoay, camera</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 2 — bố cục · mâm xoay · camera</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { aabbGap } from '../js/utils/math.js';
+    import { FixedStepper } from '../js/utils/fixedStepper.js';
+    import { RotaryTable } from '../js/scene/rotaryTable.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { CameraRig } from '../js/scene/cameras.js';
+    import { ZoneOverlay } from '../js/scene/zoneOverlay.js';
+
+    const TOL = 1e-9;
+    const stationXZ = (s) => [C.STATIONS[s].x, C.STATIONS[s].z];
+
+    function makeTable() {
+      const scene = new THREE.Scene();
+      const table = new RotaryTable();
+      scene.add(table.group);
+      return { scene, table };
+    }
+    function indexOnce(table) {
+      assertTrue(table.index(), 'index() phải được nhận');
+      let steps = 0;
+      while (table.isMoving) { table.update(C.SIM_DT); if (++steps > 1000) throw new Error('index không kết thúc'); }
+      return steps;
+    }
+
+    section('Vùng AABB (§4.9)');
+
+    test('6 cặp vùng không giao nhau, khe hở ≥ 0.05 m', () => {
+      let pairs = 0;
+      for (let i = 0; i < C.ZONES.length; i++) {
+        for (let j = i + 1; j < C.ZONES.length; j++) {
+          pairs++;
+          const g = aabbGap(C.ZONES[i], C.ZONES[j]);
+          assertTrue(g >= 0.05, `${C.ZONES[i].id}-${C.ZONES[j].id}: gap=${g.toFixed(3)}`);
+        }
+      }
+      assertEq(pairs, 6);
+    });
+
+    test('checkLayout() hợp lệ; cấu hình xấu bị phát hiện', () => {
+      assertEq(C.checkLayout().length, 0, C.checkLayout().join('; '));
+      const overlap = C.ZONES.map((z) => (z.id === 'Z2' ? { ...z, xMin: -0.30 } : z));
+      assertTrue(C.checkLayout({ zones: overlap }).some((m) => m.includes('Z1') && m.includes('Z2')), 'phải báo Z1/Z2');
+      const robots = { ...C.ROBOTS, R3: { ...C.ROBOTS.R3, base: { x: 0.40, z: 0 } } };
+      assertTrue(C.checkLayout({ robots }).some((m) => m.includes('R3')), 'phải báo R3 sát mâm');
+      const badYaw = { ...C.ROBOTS, R2: { ...C.ROBOTS.R2, yawDeg: -80 } };
+      assertTrue(C.checkLayout({ robots: badYaw }).some((m) => m.includes('Yaw R2')), 'phải báo yaw R2');
+      const badHome = { ...C.ROBOTS, R4: { ...C.ROBOTS.R4, home_mm: { x: 600, y: 0, z: 200 } } };
+      assertTrue(C.checkLayout({ robots: badHome }).some((m) => m.includes('HOME R4')), 'phải báo HOME R4');
+      C.validateLayout(); // cấu hình thật: không được ném LayoutError
+    });
+
+    section('Mâm xoay');
+
+    test('index 0: tâm 4 nest trùng S1…S4 (< 1e-9)', () => {
+      const { table } = makeTable();
+      const v = new THREE.Vector3();
+      for (let j = 0; j < 4; j++) {
+        table.nestWorldPos(j, v);
+        const [sx, sz] = stationXZ(j);
+        assertNear(v.x, sx, TOL, `nest${j}.x`); assertNear(v.y, C.WORK_Y, TOL, `nest${j}.y`); assertNear(v.z, sz, TOL, `nest${j}.z`);
+      }
+    });
+
+    test('n = 1…4: nest j đứng đúng trạm ((j+n) mod 4)+1; n=1: nest0 Tây → Bắc (S2)', () => {
+      const { table } = makeTable();
+      const v = new THREE.Vector3();
+      for (let n = 1; n <= 4; n++) {
+        indexOnce(table);
+        assertEq(table.count, n);
+        for (let j = 0; j < 4; j++) {
+          const s = (j + n) % 4;
+          assertEq(table.stationOfNest(j), s);
+          assertEq(table.nestAtStation(s), j);
+          table.nestWorldPos(j, v);
+          const [sx, sz] = stationXZ(s);
+          assertNear(v.x, sx, TOL, `n=${n} nest${j}.x`); assertNear(v.z, sz, TOL, `n=${n} nest${j}.z`);
+        }
+        if (n === 1) {
+          table.nestWorldPos(0, v);
+          assertNear(v.x, 0, TOL); assertNear(v.z, -0.30, TOL); // Bắc ✔ (CW nhìn từ trên)
+        }
+      }
+    });
+
+    test('sau 4 lần: rotation.y chuẩn hoá ≈ 0; sau 1000 lần không tích lũy lỗi', () => {
+      const { table } = makeTable();
+      for (let i = 0; i < 4; i++) indexOnce(table);
+      assertNear(Math.abs(table.angle), 0, 1e-12, 'góc sau 4 lần');
+      const v = new THREE.Vector3();
+      for (let i = 4; i < 1000; i++) indexOnce(table);
+      assertEq(table.count, 1000);
+      assertNear(table.angle, 0, 1e-12, 'góc sau 1000 lần');
+      for (let j = 0; j < 4; j++) {
+        table.nestWorldPos(j, v);
+        const [sx, sz] = stationXZ((j + 1000) % 4);
+        assertNear(v.x, sx, 1e-12); assertNear(v.z, sz, 1e-12);
+      }
+    });
+
+    test('mỗi index = 1.0 s ± 1 bước; easing: vận tốc đầu/cuối ≈ 0', () => {
+      const { table } = makeTable();
+      table.index();
+      let steps = 0;
+      const deltas = [];
+      let prev = table.angle;
+      while (table.isMoving) {
+        table.update(C.SIM_DT);
+        deltas.push(Math.abs(table.angle - prev));
+        prev = table.angle;
+        steps++;
+      }
+      assertNear(steps, 1.0 / C.SIM_DT, 1.01, 'số bước');
+      const peak = Math.max(...deltas);
+      assertTrue(deltas[0] < peak * 0.05, `bước đầu ${deltas[0]} so với đỉnh ${peak}`);
+      assertTrue(deltas[deltas.length - 2] < peak * 0.05, 'bước cuối');
+      assertNear(table.angle, -Math.PI / 2, 1e-12);
+    });
+
+    test('ở simSpeed 3.0× một lần index mất 0.333 s thời gian thực (±0.03)', () => {
+      const { table } = makeTable();
+      const st = new FixedStepper({ speed: 3 });
+      table.index();
+      let real = 0;
+      while (table.isMoving) { st.advance(0.004, (dt) => table.update(dt)); real += 0.004; if (real > 5) throw new Error('quá lâu'); }
+      assertNear(real, 1 / 3, 0.03);
+    });
+
+    test('index() bị từ chối khi đang quay', () => {
+      const { table } = makeTable();
+      assertTrue(table.index());
+      assertEq(table.index(), false);
+    });
+
+    section('Camera presets');
+
+    function makeRig() {
+      const canvas = document.createElement('canvas');
+      const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.05, 50);
+      camera.position.fromArray(C.CAMERA_PRESETS[0].position);
+      const controls = new OrbitControls(camera, canvas);
+      controls.enableDamping = true;
+      controls.target.fromArray(C.CAMERA_PRESETS[0].target);
+      controls.update();
+      return { camera, controls, rig: new CameraRig(camera, controls) };
+    }
+
+    test('6 preset: sau ≤ 1 s position/target = preset (< 1e-3); điều khiển được bật lại', () => {
+      const { camera, controls, rig } = makeRig();
+      for (let i = 0; i < 6; i++) {
+        const p = C.CAMERA_PRESETS[(i + 3) % 6]; // đi xen kẽ để mỗi lần đều là một chuyển cảnh thật
+        rig.goTo(p.id);
+        assertTrue(rig.moving); assertEq(controls.enabled, false);
+        let t = 0;
+        while (rig.moving && t < 1.0) { rig.update(1 / 60); controls.update(); t += 1 / 60; }
+        assertTrue(!rig.moving, `${p.id} chưa xong sau ${t.toFixed(2)} s`);
+        assertEq(controls.enabled, true);
+        const want = new THREE.Vector3().fromArray(p.position);
+        const wantT = new THREE.Vector3().fromArray(p.target);
+        assertTrue(camera.position.distanceTo(want) < 1e-3, `${p.id} position lệch ${camera.position.distanceTo(want)}`);
+        assertTrue(controls.target.distanceTo(wantT) < 1e-3, `${p.id} target lệch`);
+      }
+    });
+
+    test('Top-Down: Bắc (−Z) ở phía trên màn hình, không lật', () => {
+      const { camera, controls, rig } = makeRig();
+      rig.goTo('topdown', { instant: true });
+      camera.updateMatrixWorld(true);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+      assertTrue(up.z < -0.99, `up.z=${up.z}`);      // đỉnh màn hình hướng Bắc (−Z)
+      assertTrue(fwd.y < -0.99, `fwd.y=${fwd.y}`);   // nhìn thẳng xuống
+      // Trong lúc chuyển từ Overview sang Top-Down, camera không bị lật (up.y hoặc up.z hợp lý).
+      rig.goTo('overview', { instant: true });
+      rig.goTo('topdown');
+      for (let i = 0; i < 60; i++) {
+        rig.update(1 / 60); controls.update(); camera.updateMatrixWorld(true);
+        const u = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+        assertTrue(u.y > -0.01 || u.z < -0.5, `lật ở khung ${i}: up=(${u.x.toFixed(2)},${u.y.toFixed(2)},${u.z.toFixed(2)})`);
+      }
+    });
+
+    test('phím tắt 1…6 chọn đúng preset', () => {
+      const { rig } = makeRig();
+      const off = rig.bindHotkeys(window);
+      for (let n = 1; n <= 6; n++) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: String(n) }));
+        assertEq(rig.currentId, C.CAMERA_PRESETS[n - 1].id);
+      }
+      off();
+    });
+
+    section('Đế robot & overlay');
+
+    test('đế R1…R4: vị trí/yaw đúng §4.4, +X_BF hướng về tâm mâm, mặt bệ Y = 0.80', () => {
+      const scene = new THREE.Scene();
+      const fd = new FloorDeck();
+      scene.add(fd.group);
+      scene.updateMatrixWorld(true);
+      for (const id of C.ROBOT_IDS) {
+        const r = C.ROBOTS[id];
+        const { root, zUp } = fd.mounts[id];
+        const p = root.getWorldPosition(new THREE.Vector3());
+        assertNear(p.x, r.base.x, TOL); assertNear(p.y, 0.80, TOL); assertNear(p.z, r.base.z, TOL);
+        assertNear(root.rotation.y, r.yawDeg * Math.PI / 180, 1e-12, `${id} yaw`);
+        const a = new THREE.Object3D(); a.position.set(0.1, 0, 0); zUp.add(a); // +X_BF (Z-up)
+        scene.updateMatrixWorld(true);
+        const q = a.getWorldPosition(new THREE.Vector3());
+        const dir = new THREE.Vector3(q.x - p.x, 0, q.z - p.z).normalize();
+        const toC = new THREE.Vector3(-p.x, 0, -p.z).normalize();
+        assertNear(dir.dot(toC), 1, 1e-9, `${id} hướng về tâm`);
+        const up = new THREE.Object3D(); up.position.set(0, 0, 0.1); zUp.add(up); // +Z_BF phải là +Y Three
+        scene.updateMatrixWorld(true);
+        assertNear(up.getWorldPosition(new THREE.Vector3()).y - 0.80, 0.1, TOL, `${id} Z-up`);
+      }
+    });
+
+    test('đế R1 xoay −27.26° (mũi tên xanh chỉ tâm mâm)', () => {
+      assertNear(C.ROBOTS.R1.yawDeg, -27.26, 0.01);
+    });
+
+    test('ZoneOverlay: ẩn mặc định; 4 hộp đúng toạ độ cấu hình; marker đúng điểm làm việc', () => {
+      const ov = new ZoneOverlay();
+      assertEq(ov.visible, false);
+      ov.group.updateMatrixWorld(true);
+      for (const z of C.ZONES) {
+        const mesh = ov.group.getObjectByName(`zone:${z.id}`);
+        const box = new THREE.Box3().setFromObject(mesh);
+        // Geometry lưu float32 → sai số ~1e-8 là bình thường.
+        assertNear(box.min.x, z.xMin, 1e-6); assertNear(box.max.x, z.xMax, 1e-6);
+        assertNear(box.min.z, z.zMin, 1e-6); assertNear(box.max.z, z.zMax, 1e-6);
+      }
+      for (const id of C.ROBOT_IDS) {
+        for (const p of C.workPoints(id)) {
+          const m = ov.group.getObjectByName(`target:${id}:${p.id}`);
+          assertTrue(!!m, `thiếu marker ${id}:${p.id}`);
+          assertNear(m.position.x, p.x, 1e-12); assertNear(m.position.z, p.z, 1e-12);
+          assertNear(m.position.y, C.WORK_Y + p.zBF_mm * 0.001, 1e-12);
+        }
+        assertTrue(!!ov.group.getObjectByName(`home:${id}`), `thiếu HOME ${id}`);
+      }
+      assertTrue(ov.toggle()); assertTrue(!ov.toggle());
+    });
+
+    await run();
+  </script>
+</body>
+</html>

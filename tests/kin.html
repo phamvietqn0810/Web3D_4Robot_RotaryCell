@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · động học FK/IK, quỹ đạo, tầm với</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 4 — động học · quỹ đạo · tầm với</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { DEG, MM, wrapAngle } from '../js/utils/math.js';
+    import { getKin } from '../js/kinematics/robotKin.js';
+    import { limitsOf, IK_ERROR, violation, maxJointStep } from '../js/kinematics/limits.js';
+    import { scaraFK, scaraIK } from '../js/kinematics/scaraKin.js';
+    import { sixDofFK, sixDofIK, sixDofElbow } from '../js/kinematics/sixDofKin.js';
+    import { MoveJ, MoveL } from '../js/kinematics/trajectory.js';
+
+    const T0 = performance.now();
+    const rows = C.reachReport();
+    const kinOf = (id) => getKin(C.ROBOTS[id]);
+    const angDiff = (a, b) => Math.abs(wrapAngle(a - b));
+
+    section('IK → FK trên mọi điểm làm việc (CLAUDE.md §4.5/§4.7)');
+
+    test('reachReport phủ đủ điểm: 4 robot × (điểm × 3 cao độ + HOME)', () => {
+      // R1: 3 điểm · R2: 2 · R3: 5 · R4: 6 ⇒ 16 điểm × 3 cao độ + 4 HOME = 52
+      assertEq(rows.length, 52, 'số dòng reachReport');
+      for (const id of C.ROBOT_IDS) assertTrue(rows.some((r) => r.robot === id && r.point === 'HOME'), `thiếu HOME ${id}`);
+    });
+
+    test('IK→FK: sai số vị trí < 0.01 mm, yaw < 0.01°, trong giới hạn khớp (4 giá trị yaw)', () => {
+      let n = 0;
+      for (const row of rows) {
+        const kin = kinOf(row.robot);
+        for (const yaw of [0, 0.5, -2.0, 2.9]) {
+          const t = { x: row.x_mm * MM, y: row.y_mm * MM, z: row.z_mm * MM, yaw };
+          const res = kin.ik(t);
+          assertTrue(res.ok, `IK ${row.robot}:${row.point}/${row.variant} yaw=${yaw}: ${res.error}`);
+          assertEq(violation(res.q, kin.limits), -1, `${row.robot}:${row.point}/${row.variant} vượt giới hạn khớp`);
+          const f = kin.fk(res.q);
+          const e = Math.hypot(f.x - t.x, f.y - t.y, f.z - t.z) / MM;
+          assertTrue(e < 0.01, `${row.robot}:${row.point}/${row.variant} sai số ${e} mm`);
+          assertTrue(angDiff(f.yaw, yaw) < 0.01 * DEG, `${row.robot}:${row.point}/${row.variant} yaw lệch`);
+          n++;
+        }
+      }
+      assertEq(n, 52 * 4, 'số cặp (điểm, yaw)');
+    });
+
+    test('tỷ lệ tầm với khớp bảng §4.5 (±0.5 %) và ≤ 85 %', () => {
+      const pick = (rid, pid) => rows.find((r) => r.robot === rid && r.point === pid && r.variant === 'pick');
+      const want = [
+        ['R1', 'P1', 80], ['R1', 'S1', 82.5], ['R1', 'BIN', 66],
+        ['R2', 'LP', 72], ['R2', 'S2', 80], ['R3', 'S3', 80],
+        ['R4', 'S4', 59], ['R4', 'C4', 59],
+        ['R4', 'K0', 53], ['R4', 'K1', 60], ['R4', 'K2', 58], ['R4', 'K3', 65],
+      ];
+      for (const [rid, pid, pct] of want) assertNear(pick(rid, pid).ratio * 100, pct, 0.6, `${rid}:${pid}`);
+      // 4 góc contour: (422,∓22) xa nhất 84.6 %, (378,∓22) 75.7 %
+      for (const [pid, pct] of [['C1', 84.6], ['C2', 75.7], ['C3', 75.7], ['C4c', 84.6]]) {
+        assertNear(pick('R3', pid).ratio * 100, pct, 0.1, `R3:${pid}`);
+      }
+      for (const r of rows) assertTrue(r.ratio <= 0.85 + 1e-9, `${r.robot}:${r.point}/${r.variant} ${(r.ratio * 100).toFixed(1)} %`);
+    });
+
+    test('validateLayout() (hình học + tầm với + IK) không có cảnh báo', () => {
+      assertEq(C.checkLayout().length, 0, C.checkLayout().join('; '));
+      C.validateLayout();
+    });
+
+    test('validateLayout phát hiện robot quá xa điểm làm việc (R2 lùi ra 0.95 m)', () => {
+      const robots = { ...C.ROBOTS, R2: { ...C.ROBOTS.R2, base: { x: 0, z: -0.95 } } };
+      const errs = C.checkLayout({ robots });
+      assertTrue(errs.some((m) => m.includes('Vượt tầm với R2')), errs.join('; '));
+      assertTrue(errs.some((m) => m.includes('IK R2') && m.includes('UNREACHABLE')), 'phải báo IK UNREACHABLE');
+    });
+
+    test('spec.reach phải khớp link (phát hiện cấu hình lệch)', () => {
+      const robots = { ...C.ROBOTS, R4: { ...C.ROBOTS.R4, spec: { ...C.ROBOTS.R4.spec, reach: 0.9 } } };
+      assertTrue(C.checkLayout({ robots }).some((m) => m.includes('spec.reach')));
+    });
+
+    section('FK → IK → FK trên mẫu ngẫu nhiên (cấu hình elbow-up)');
+
+    test('6-DOF (R2, R3, R4): ≥ 1000 mẫu hợp lệ mỗi robot, q khôi phục < 1e-6', () => {
+      const rng = new Rng(11);
+      for (const id of ['R2', 'R3', 'R4']) {
+        const kin = kinOf(id);
+        const lim = kin.limits;
+        let valid = 0;
+        for (let attempt = 0; attempt < 60000 && valid < 2500; attempt++) {
+          const q = [
+            rng.range(lim.min[0], lim.max[0]), rng.range(lim.min[1], lim.max[1]), rng.range(lim.min[2], lim.max[2]),
+            0, 0, rng.range(-Math.PI + 0.01, Math.PI - 0.01),
+          ];
+          q[4] = Math.PI / 2 - q[1] - q[2];
+          if (violation(q, lim) !== -1) continue;
+          const f = kin.fk(q);
+          const rho = f.x * Math.cos(q[0]) + f.y * Math.sin(q[0]);       // wrist phải nằm phía trước trục J1
+          if (rho < 0.01) continue;
+          // elbow-up: khuỷu cao hơn đường vai–cổ tay
+          const e = sixDofElbow(q, kin.spec);
+          const L6 = kin.spec.d6 + kin.spec.toolLength;
+          const h = f.z + L6 - kin.spec.d1;
+          const beta = Math.atan2(h, rho);
+          const e1 = Math.atan2(e[2] - kin.spec.d1, e[0] * Math.cos(q[0]) + e[1] * Math.sin(q[0]));
+          if (!(e1 > beta + 1e-6)) continue;
+          const res = kin.ik({ x: f.x, y: f.y, z: f.z, yaw: f.yaw });
+          if (!res.ok) {
+            // chỉ chấp nhận lỗi tầm với tại biên (D sát a2+d4)
+            assertTrue(res.error === IK_ERROR.UNREACHABLE || res.error === IK_ERROR.SINGULAR, `${id} IK lỗi ${res.error}`);
+            continue;
+          }
+          for (let i = 0; i < 6; i++) assertTrue(angDiff(res.q[i], q[i]) < 1e-6, `${id} J${i + 1} lệch ${res.q[i]} vs ${q[i]}`);
+          const f2 = kin.fk(res.q);
+          assertTrue(Math.hypot(f2.x - f.x, f2.y - f.y, f2.z - f.z) < 1e-6, `${id} FK lệch`);
+          valid++;
+        }
+        assertTrue(valid >= 1000, `${id}: chỉ ${valid} mẫu hợp lệ`);
+      }
+    });
+
+    test('SCARA (R1): ≥ 1000 mẫu, q khôi phục < 1e-6', () => {
+      const rng = new Rng(12);
+      const kin = kinOf('R1');
+      const lim = kin.limits;
+      let valid = 0;
+      for (let attempt = 0; attempt < 20000 && valid < 2500; attempt++) {
+        const q = [
+          rng.range(lim.min[0], lim.max[0]), rng.range(-140 * DEG, -5 * DEG), rng.range(lim.min[2], lim.max[2]),
+          rng.range(-Math.PI + 0.01, Math.PI - 0.01),
+        ];
+        const f = kin.fk(q);
+        const res = kin.ik({ x: f.x, y: f.y, z: f.z, yaw: f.yaw });
+        if (!res.ok) { assertTrue(res.error !== null); continue; }
+        for (let i = 0; i < 4; i++) assertTrue(angDiff(res.q[i], q[i]) < 1e-6 || i === 2, `J${i + 1} lệch`);
+        assertNear(res.q[2], q[2], 1e-9, 'J3');
+        valid++;
+      }
+      assertTrue(valid >= 1000, `chỉ ${valid} mẫu`);
+    });
+
+    test('tool-down: trục tool = (0,0,−1); J5 = 90° − J2 − J3; yaw = J1 − J6 (1000 mẫu mỗi robot)', () => {
+      const rng = new Rng(13);
+      for (const id of ['R2', 'R3', 'R4']) {
+        const kin = kinOf(id);
+        let n = 0;
+        while (n < 1000) {
+          const t = { x: rng.range(0.1, 0.4) * kin.reach / 0.5, y: rng.range(-0.3, 0.3), z: rng.range(0.0, 0.15), yaw: rng.range(-3, 3) };
+          const res = kin.ik(t);
+          if (!res.ok) continue;
+          const f = kin.fk(res.q);
+          assertNear(f.axis[0], 0, 1e-9); assertNear(f.axis[1], 0, 1e-9); assertNear(f.axis[2], -1, 1e-9);
+          assertNear(res.q[4], Math.PI / 2 - res.q[1] - res.q[2], 1e-12, 'J5');
+          assertEq(res.q[3], 0);
+          assertTrue(angDiff(f.yaw, res.q[0] - res.q[5]) < 1e-9, 'yaw = J1 − J6');
+          n++;
+        }
+      }
+    });
+
+    section('Biên: ngoài tầm, kỳ dị, giới hạn khớp, NaN');
+
+    test('ngoài tầm → UNREACHABLE; dưới tầm tối thiểu/trục J1 → SINGULAR', () => {
+      const r2 = kinOf('R2');
+      assertEq(r2.ik({ x: 0.60, y: 0, z: 0.05, yaw: 0 }).error, IK_ERROR.UNREACHABLE);
+      assertEq(r2.ik({ x: 0, y: 0, z: 0.05, yaw: 0 }).error, IK_ERROR.SINGULAR);
+      assertEq(r2.ik({ x: 0.01, y: 0, z: -0.01, yaw: 0 }).error, IK_ERROR.SINGULAR);
+      const r1 = kinOf('R1');
+      assertEq(r1.ik({ x: 0.7, y: 0, z: 0.05, yaw: 0 }).error, IK_ERROR.UNREACHABLE);
+      assertEq(r1.ik({ x: 0, y: 0, z: 0.05, yaw: 0 }).error, IK_ERROR.SINGULAR);
+    });
+
+    test('vượt giới hạn khớp → JOINT_LIMIT (quill SCARA; J2 R2 bị siết)', () => {
+      assertEq(kinOf('R1').ik({ x: 0.3, y: 0, z: 0.20, yaw: 0 }).error, IK_ERROR.JOINT_LIMIT); // z > hành trình quill
+      assertEq(kinOf('R1').ik({ x: 0.3, y: 0, z: -0.01, yaw: 0 }).error, IK_ERROR.JOINT_LIMIT);
+      const r2 = kinOf('R2');
+      const tight = { ...r2.limits, max: [...r2.limits.max] };
+      tight.max[1] = 10 * DEG;
+      const t = { x: 0.40, y: 0, z: 0.033, yaw: 0 };
+      assertTrue(r2.ik(t).ok);
+      assertEq(r2.ik(t, undefined, tight).error, IK_ERROR.JOINT_LIMIT);
+    });
+
+    test('5000 đích ngẫu nhiên (kể cả NaN/Infinity): không bao giờ NaN trong nghiệm', () => {
+      const rng = new Rng(14);
+      const bad = [NaN, Infinity, -Infinity, 1e300];
+      for (const id of C.ROBOT_IDS) {
+        const kin = kinOf(id);
+        for (let i = 0; i < 5000; i++) {
+          const pick = () => (rng.chance(0.02) ? bad[Math.floor(rng.next() * bad.length)] : rng.range(-2, 2));
+          const t = { x: pick(), y: pick(), z: pick(), yaw: pick() };
+          const r = kin.ik(t);
+          if (r.ok) assertTrue(r.q.every(Number.isFinite), `${id}: nghiệm không hữu hạn`);
+          else assertTrue(Object.values(IK_ERROR).includes(r.error), `${id}: mã lỗi lạ ${r.error}`);
+        }
+      }
+    });
+
+    section('Quỹ đạo MOVJ / MOVL');
+
+    function lineDeviation(p, a, b) {
+      const ab = [b.x - a.x, b.y - a.y, b.z - a.z];
+      const ap = [p.x - a.x, p.y - a.y, p.z - a.z];
+      const L2 = ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2;
+      const k = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / L2;
+      return Math.hypot(ap[0] - k * ab[0], ap[1] - k * ab[1], ap[2] - k * ab[2]);
+    }
+
+    const segments = [
+      ['R1', { x: 0.25, y: -0.10, z: 0.05, yaw: 0.2 }, { x: 0.35, y: 0.10, z: 0.05, yaw: 0.2 }],
+      ['R2', { x: 0.30, y: -0.10, z: 0.10, yaw: 0.3 }, { x: 0.30, y: 0.10, z: 0.10, yaw: 0.3 }],
+      ['R3', { x: 0.30, y: -0.10, z: 0.08, yaw: 0.3 }, { x: 0.30, y: 0.10, z: 0.08, yaw: 0.3 }],
+      ['R4', { x: 0.40, y: -0.10, z: 0.10, yaw: 0.0 }, { x: 0.40, y: 0.10, z: 0.10, yaw: 0.0 }],
+    ];
+
+    test('MOVL 200 mm: lệch đường thẳng < 0.05 mm (qua IK→FK), vận tốc đỉnh ≤ V, bước khớp ≤ maxJointStep', () => {
+      for (const [id, A, B] of segments) {
+        const kin = kinOf(id);
+        const v = 0.2;
+        const mv = new MoveL(A, B, v, (p, out) => kin.ik(p, out));
+        assertTrue(mv.length > 0.19, `${id} L=${mv.length}`);
+        assertTrue(mv.peakLinearSpeed <= v * 1.001, `${id} vpk=${mv.peakLinearSpeed}`);
+        // 1000 mẫu đều theo thời gian
+        let worst = 0;
+        const q = new Array(kin.dof).fill(0);
+        for (let i = 0; i <= 1000; i++) {
+          assertTrue(mv.sampleQ((i / 1000) * mv.duration, q), `${id} IK lỗi ${mv.lastError}`);
+          const f = kin.fk(q);
+          worst = Math.max(worst, lineDeviation(f, A, B) / MM);
+        }
+        assertTrue(worst < 0.05, `${id} lệch ${worst} mm`);
+        // bước theo SIM_DT
+        const step = maxJointStep(kin.limits, C.SIM_DT);
+        let prev = new Array(kin.dof).fill(0);
+        let prevPos = null;
+        let maxV = 0;
+        mv.sampleQ(0, prev);
+        const cur = new Array(kin.dof).fill(0);
+        for (let t = C.SIM_DT; t <= mv.duration + C.SIM_DT; t += C.SIM_DT) {
+          mv.sampleQ(Math.min(t, mv.duration), cur);
+          for (let i = 0; i < kin.dof; i++) assertTrue(Math.abs(cur[i] - prev[i]) <= step[i], `${id} J${i + 1} nhảy ${Math.abs(cur[i] - prev[i])} > ${step[i]}`);
+          const f = kin.fk(cur);
+          if (prevPos) maxV = Math.max(maxV, Math.hypot(f.x - prevPos.x, f.y - prevPos.y, f.z - prevPos.z) / C.SIM_DT);
+          prevPos = { x: f.x, y: f.y, z: f.z };
+          for (let i = 0; i < kin.dof; i++) prev[i] = cur[i];
+        }
+        assertTrue(maxV <= v * 1.001, `${id} v đỉnh đo được ${maxV}`);
+      }
+    });
+
+    test('MOVL: điểm đầu/cuối chính xác; vận tốc đầu/cuối ≈ 0', () => {
+      const kin = kinOf('R3');
+      const [, A, B] = segments[2];
+      const mv = new MoveL(A, B, 0.05, (p, out) => kin.ik(p, out)); // 50 mm/s như contour R3
+      const p0 = { ...mv.samplePose(0) }; const p1 = { ...mv.samplePose(mv.duration) };
+      assertNear(p0.y, A.y, 1e-12); assertNear(p1.y, B.y, 1e-12);
+      const d0 = Math.abs(mv.samplePose(C.SIM_DT).y - A.y);
+      assertTrue(d0 < 2e-5, `bước đầu quá lớn: ${d0}`);
+    });
+
+    test('MOVJ 90° J1 ở 100 % với 300 °/s: ≥ 0.30 s; 50 % → ≈ gấp đôi phần chạy đều', () => {
+      const lim = kinOf('R2').limits;
+      const a = [0, 0, 0, 0, 0, 0];
+      const b = [Math.PI / 2, 0, 0, 0, 0, 0];
+      const m100 = new MoveJ(a, b, lim, 100);
+      const m50 = new MoveJ(a, b, lim, 50);
+      assertTrue(m100.duration >= 0.30, `T=${m100.duration}`);
+      assertNear(m100.duration, 0.30 + 0.15, 1e-9);
+      assertNear(m50.duration, 0.60 + 0.15, 1e-9);
+      assertNear(m100.sample(0)[0], 0, 1e-15); assertNear(m100.sample(m100.duration)[0], Math.PI / 2, 1e-15);
+    });
+
+    test('MOVJ nhiều khớp: về đích cùng lúc (cùng 1 bước), tốc độ ≤ max × 1.001', () => {
+      const kin = kinOf('R4');
+      const ikA = kin.ik({ x: 0.25, y: 0, z: 0.2, yaw: 0 });
+      const ikB = kin.ik({ x: -0.30, y: -0.40, z: 0.04, yaw: 1.0 });
+      assertTrue(ikA.ok && ikB.ok);
+      const qA = ikA.q.slice(); const qB = ikB.q.slice();
+      const mv = new MoveJ(qA, qB, kin.limits, 100);
+      let prev = mv.sample(0);
+      prev = prev.slice();
+      const doneAt = new Array(6).fill(-1);
+      const cur = new Array(6);
+      let k = 0;
+      for (let t = C.SIM_DT; t <= mv.duration + 5 * C.SIM_DT; t += C.SIM_DT) {
+        k++;
+        mv.sample(t, cur);
+        for (let i = 0; i < 6; i++) {
+          assertTrue(Math.abs(cur[i] - prev[i]) / C.SIM_DT <= kin.limits.maxSpeed[i] * 1.001, `J${i + 1} quá tốc`);
+          if (doneAt[i] < 0 && Math.abs(cur[i] - qB[i]) < 1e-9) doneAt[i] = k;
+          prev[i] = cur[i];
+        }
+      }
+      const moving = doneAt.filter((v, i) => Math.abs(qB[i] - qA[i]) > 0.05);
+      assertTrue(moving.every((v) => v > 0), 'có khớp chưa về đích');
+      assertTrue(Math.max(...moving) - Math.min(...moving) <= 1, `lệch ${moving.join(',')}`);
+    });
+
+    section('Tính thuần của kinematics/');
+
+    test('kinematics/ không import three / không dùng DOM; chỉ import nội bộ & utils/math.js', async () => {
+      for (const f of ['limits', 'scaraKin', 'sixDofKin', 'robotKin', 'trajectory']) {
+        const src = await (await fetch(`../js/kinematics/${f}.js`)).text();
+        const noComments = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+        assertTrue(!/\bTHREE\b|\bdocument\b|\bwindow\b/.test(noComments), `${f}.js dùng THREE/DOM`);
+        for (const m of src.matchAll(/from\s+'([^']+)'/g)) {
+          assertTrue(m[1].startsWith('./') || m[1] === '../utils/math.js', `${f}.js import lạ: ${m[1]}`);
+        }
+      }
+    });
+
+    test('toàn bộ trang test chạy < 3 s', () => {
+      const dt = performance.now() - T0;
+      assertTrue(dt < 3000, `mất ${dt.toFixed(0)} ms`);
+    });
+
+    await run();
+  </script>
+</body>
+</html>

@@ -1,0 +1,238 @@
+﻿<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · quét va chạm 4 robot (Task 7)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 7 — quét va chạm 4 robot (hộp bao theo từng link) · 4 robot ở HOME · hiệu năng</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { addLights } from '../js/scene/lights.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { RotaryTable } from '../js/scene/rotaryTable.js';
+    import { Fixtures } from '../js/scene/fixtures.js';
+    import { InfeedConveyorView } from '../js/scene/infeedConveyor.js';
+    import { OutfeedConveyorView } from '../js/scene/outfeedConveyor.js';
+    import { ProductViews } from '../js/scene/products.js';
+    import { RobotCell } from '../js/robots/robotCell.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+    const TOL = 0.002;          // m — hai hộp bao giao nhau > 2 mm trên cả 3 trục mới tính là va chạm (chạm mặt không tính)
+    const CHECK_EVERY = 3;      // kiểm 1 lần mỗi 3 bước (40 Hz) ⇒ 30 s = 1200 khung
+
+    function build(simOpts = {}) {
+      const scene = new THREE.Scene();
+      const sim = new Sim(simOpts);
+      addLights(scene);
+      const floorDeck = new FloorDeck();
+      const table = new RotaryTable({ model: sim.table });
+      const infeedView = new InfeedConveyorView();
+      const outfeedView = new OutfeedConveyorView();
+      const fixtures = new Fixtures();
+      scene.add(floorDeck.group, table.group, infeedView.group, outfeedView.group, fixtures.group);
+      const anchors = {};
+      const products = new ProductViews(sim.model, scene, { bin: fixtures.bin, table, anchors });
+      const cell = new RobotCell({ floorDeck, yrcs: sim.yrcs, anchors });
+      scene.updateMatrixWorld(true);
+      return { scene, sim, floorDeck, table, infeedView, outfeedView, fixtures, products, cell };
+    }
+
+    const overlap = (a, b) => a.min.x < b.max.x - TOL && a.max.x > b.min.x + TOL
+      && a.min.y < b.max.y - TOL && a.max.y > b.min.y + TOL
+      && a.min.z < b.max.z - TOL && a.max.z > b.min.z + TOL;
+
+    /** Danh sách mesh "link" của robot (bỏ marker TCP) + hộp bao tái sử dụng. */
+    function linkSets(w) {
+      return Object.fromEntries(IDS.map((id) => {
+        const meshes = [];
+        w.cell.robots[id].rig.traverse((o) => { if (o.isMesh && o !== w.cell.robots[id].tcpMarker) meshes.push(o); });
+        return [id, { meshes, boxes: meshes.map(() => new THREE.Box3()) }];
+      }));
+    }
+    /** Thiết bị tĩnh: băng tải vào/ra, thiết bị phụ trợ, tấm mâm + vành + moay-ơ. */
+    function equipmentSet(w) {
+      const objs = [];
+      // Bỏ mesh trong suốt (tia nhìn xuống P1 của camera, tia quang cảm biến…) — chỉ là hiển thị, không phải vật thể.
+      const take = (root) => root.traverse((o) => { if (o.isMesh && !o.material.transparent) objs.push(o); });
+      take(w.infeedView.group); take(w.outfeedView.group); take(w.fixtures.group);
+      objs.push(...w.table.group.children.filter((o) => o.name === 'bezel'));
+      objs.push(...w.table.rotor.children.filter((o) => o.name === 'plate' || o.geometry instanceof THREE.CylinderGeometry));
+      return { objs, boxes: objs.map((o) => new THREE.Box3().setFromObject(o)) };
+    }
+
+    class Sweeper {
+      constructor(w) {
+        this.w = w;
+        this.links = linkSets(w);
+        this.equip = equipmentSet(w);
+        this.cartonBoxes = [];
+        this.checks = 0;
+        this.pairHits = [];   // { a, b }
+        this.equipHits = [];  // { robot, what }
+      }
+      refresh() {
+        const w = this.w;
+        w.scene.updateMatrixWorld(true);
+        for (const id of IDS) {
+          const s = this.links[id];
+          s.meshes.forEach((m, i) => { if (m.visible) s.boxes[i].setFromObject(m); else s.boxes[i].makeEmpty(); });
+        }
+        this.cartonBoxes.length = 0;
+        // Thùng carton là mesh gộp (hộp bao đặc) nên dựng lại từ 5 tấm: đáy + 4 thành (dày 3 mm, như scene/products.js).
+        const { outer, height, floor } = C.PRODUCT.carton;
+        const t = 0.003;
+        for (const v of w.products.cartonViews.values()) {
+          const p = v.position;
+          const h = outer / 2;
+          const mk = (x0, x1, y0, y1, z0, z1) => new THREE.Box3(
+            new THREE.Vector3(p.x + x0, p.y + y0, p.z + z0), new THREE.Vector3(p.x + x1, p.y + y1, p.z + z1));
+          this.cartonBoxes.push(
+            mk(-h, h, 0, floor, -h, h),
+            mk(-h, h, 0, height, h - t, h), mk(-h, h, 0, height, -h, -h + t),
+            mk(h - t, h, 0, height, -h, h), mk(-h, -h + t, 0, height, -h, h),
+          );
+        }
+      }
+      check() {
+        this.refresh();
+        this.checks++;
+        for (let a = 0; a < IDS.length; a++) {
+          for (let b = a + 1; b < IDS.length; b++) {
+            const A = this.links[IDS[a]]; const B = this.links[IDS[b]];
+            for (let i = 0; i < A.boxes.length; i++) {
+              if (A.boxes[i].isEmpty()) continue;
+              for (let j = 0; j < B.boxes.length; j++) {
+                if (!B.boxes[j].isEmpty() && overlap(A.boxes[i], B.boxes[j])) this.pairHits.push({ t: this.w.sim.time, a: IDS[a], b: IDS[b], i, j });
+              }
+            }
+          }
+        }
+        for (const id of IDS) {
+          const S = this.links[id];
+          S.boxes.forEach((bx, i) => {
+            if (bx.isEmpty()) return;
+            this.equip.boxes.forEach((eb, k) => {
+              if (overlap(bx, eb)) this.equipHits.push({ t: this.w.sim.time, robot: id, what: this.equip.objs[k].name || this.equip.objs[k].parent.name });
+            });
+            for (const cb of this.cartonBoxes) if (overlap(bx, cb)) this.equipHits.push({ t: this.w.sim.time, robot: id, what: 'carton' });
+          });
+        }
+      }
+    }
+
+    function frame(w, sweeper, n) {
+      for (let i = 0; i < n; i++) {
+        w.sim.step(DT);
+        if (i % CHECK_EVERY === 0) {
+          w.cell.sync(DT);
+          w.products.sync();
+          sweeper.check();
+        }
+      }
+    }
+
+    const names = (hits, key) => [...new Set(hits.map((h) => h[key] + '@' + h.robot))].slice(0, 6).join(', ');
+    const hitText = (s) => `${s.pairHits.length} giao robot–robot (vd ${JSON.stringify(s.pairHits[0])}), ${s.equipHits.length} giao robot–thiết bị (${names(s.equipHits, 'what')})`;
+
+    // ════════════════════════ HOME ════════════════════════
+    section('4 robot ở HOME');
+
+    test('4 robot ở HOME cùng lúc: không giao nhau, TCP cách tâm mâm ≥ 0.50 m, không link nào trong đĩa mâm (R = 0.42, Y < 1.0), không giao thiết bị', () => {
+      const w = build({ autoSpawn: false });
+      const s = new Sweeper(w);
+      w.cell.sync(0); s.check();
+      assertEq(s.pairHits.length, 0, hitText(s));
+      assertEq(s.equipHits.length, 0, hitText(s));
+      const v = { x: 0, y: 0, z: 0 };
+      for (const id of IDS) {
+        w.sim.yrcs[id].getTcpWorld(v);
+        assertTrue(Math.hypot(v.x, v.z) >= 0.5 - 1e-9, `${id} cách tâm mâm ${Math.hypot(v.x, v.z)}`);
+        s.links[id].boxes.forEach((bx, i) => {
+          if (bx.min.y >= 1.0) return;
+          const dx = Math.max(bx.min.x - C.TABLE.cx, 0, C.TABLE.cx - bx.max.x);
+          const dz = Math.max(bx.min.z - C.TABLE.cz, 0, C.TABLE.cz - bx.max.z);
+          assertTrue(Math.hypot(dx, dz) >= C.TABLE.radius, `${id} link #${i} trong đĩa mâm (cách ${Math.hypot(dx, dz).toFixed(3)} m)`);
+        });
+      }
+    });
+
+    // ════════════════════════ Quét 30 s ════════════════════════
+    section('Quét va chạm đồng thời 30 s mô phỏng');
+
+    test('4 job INFORM chạy đồng thời liên tục 30 s (1200 khung): 0 giao robot–robot, 0 giao robot–thiết bị, TCP luôn trong vùng', () => {
+      const w = build({ autoSpawn: false });
+      const s = new Sweeper(w);
+      const total = Math.round(30 / DT);
+      let zoneBad = 0;
+      const v = { x: 0, y: 0, z: 0 };
+      for (let i = 0; i < total; i++) {
+        if (!w.sim.manual.busy) w.sim.manual.runAll();        // luôn có cả 4 robot đang chạy (R4 từ chối khi thùng đầy: bỏ qua)
+        w.sim.step(DT);
+        for (const id of IDS) {
+          w.sim.yrcs[id].getTcpWorld(v);
+          const z = C.zoneOf(id);
+          if (v.x < z.xMin || v.x > z.xMax || v.z < z.zMin || v.z > z.zMax || v.y < z.yMin || v.y > z.yMax) zoneBad++;
+        }
+        if (i % CHECK_EVERY === 0) { w.cell.sync(DT); w.products.sync(); s.check(); }
+      }
+      assertTrue(s.checks >= 1000, `chỉ ${s.checks} khung kiểm`);
+      assertEq(zoneBad, 0, 'bước TCP ngoài vùng');
+      assertEq(s.pairHits.length, 0, hitText(s));
+      assertEq(s.equipHits.length, 0, hitText(s));
+    });
+
+    test('AUTO DEMO dưới PLC 40 s mô phỏng (có băng tải, thùng, camera): 0 giao robot–robot/thiết bị, 0 vi phạm vùng', () => {
+      const w = build({ seed: 42 });
+      w.sim.demo.setEnabled(true);
+      const s = new Sweeper(w);
+      frame(w, s, Math.round(40 / DT));
+      assertTrue(s.checks >= 1000, `chỉ ${s.checks} khung kiểm`);
+      assertEq(w.sim.zoneGuard.count, 0);
+      assertEq(s.pairHits.length, 0, hitText(s));
+      assertEq(s.equipHits.length, 0, hitText(s));
+      assertTrue(w.sim.plc.cycles >= 3, `chu kỳ ${w.sim.plc.cycles}`);
+    });
+
+    // ════════════════════════ Hiệu năng ════════════════════════
+    section('Hiệu năng dựng hình');
+
+    test('toàn cảnh (4 robot + thiết bị + bóng đổ): draw call < 300, tam giác < 300 k', () => {
+      const w = build({ seed: 42 });
+      let renderer;
+      try { renderer = new THREE.WebGLRenderer({ canvas: document.createElement('canvas'), antialias: false }); } catch { renderer = null; }
+      if (!renderer) { window.__perf = 'WebGL không khả dụng — bỏ qua'; return; }
+      renderer.shadowMap.enabled = true;
+      renderer.setSize(320, 200, false);
+      const cam = new THREE.PerspectiveCamera(45, 1.6, 0.05, 50);
+      cam.position.set(0.9, 2.4, 3.2); cam.lookAt(-0.1, 0.85, 0.15);
+      w.sim.demo.setEnabled(true);
+      w.sim.run(15);
+      w.cell.sync(DT); w.products.sync();
+      renderer.render(w.scene, cam);
+      const { calls, triangles } = renderer.info.render;
+      window.__perf = `draw=${calls} tri=${triangles} geom=${renderer.info.memory.geometries}`;
+      assertTrue(calls < 300, `draw call ${calls}`);
+      assertTrue(triangles < 300000, `tam giác ${triangles}`);
+      renderer.dispose();
+    });
+
+    await run();
+  </script>
+</body>
+</html>

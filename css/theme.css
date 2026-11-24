@@ -1,0 +1,37 @@
+/* Industrial Dark SCADA — biến màu, font, kích thước dùng chung */
+:root {
+  --bg-0: #0b0f14;
+  --bg-1: #11171e;
+  --bg-2: #18212b;
+  --line: #2a3744;
+  --text: #cfd8e3;
+  --text-dim: #7b8a9a;
+  --run: #3ddc84;
+  --warn: #ffb020;
+  --alarm: #ff4d4f;
+  --info: #3aa0ff;
+  --accent: #00c2d1;
+
+  --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: Consolas, "Courier New", monospace;
+
+  --header-h: 48px;
+  --status-h: 28px;
+  --panel-w: 420px;
+  --radius: 4px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg-0);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  overflow: hidden;
+}
+
+.dim { color: var(--text-dim); }
+.grow { flex: 1 1 auto; }

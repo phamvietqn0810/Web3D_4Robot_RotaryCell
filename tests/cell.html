@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · băng tải, thiết bị phụ trợ, cellModel</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 3 — băng tải · thiết bị · sản phẩm · cellModel</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, assertThrows, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { aabbGap } from '../js/utils/math.js';
+    import { CellModel, OWNER, BIN_CAPACITY } from '../js/control/cellModel.js';
+    import { InfeedBelt, OutfeedBelt, SPAWN_GAP } from '../js/control/conveyorModel.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { RotaryTable } from '../js/scene/rotaryTable.js';
+    import { InfeedConveyorView } from '../js/scene/infeedConveyor.js';
+    import { OutfeedConveyorView } from '../js/scene/outfeedConveyor.js';
+    import { Fixtures } from '../js/scene/fixtures.js';
+    import { ProductViews } from '../js/scene/products.js';
+
+    const DT = C.SIM_DT;
+    const steps = (n, fn) => { for (let i = 0; i < n; i++) fn(DT); };
+
+    function build({ autoSpawn = false, autoVision = false, autoRun = true, autoFeed = true } = {}) {
+      const scene = new THREE.Scene();
+      const model = new CellModel({ rng: new Rng(42) });
+      const infeed = new InfeedBelt(model, { autoRun, autoSpawn, autoVision });
+      const outfeed = new OutfeedBelt(model, { autoFeed });
+      const fixtures = new Fixtures();
+      const table = new RotaryTable();
+      const views = {
+        infeed: new InfeedConveyorView(), outfeed: new OutfeedConveyorView(),
+      };
+      scene.add(new FloorDeck().group, table.group, views.infeed.group, views.outfeed.group, fixtures.group);
+      const products = new ProductViews(model, scene, { bin: fixtures.bin, table });
+      const tick = (dt = DT) => { model.ensureLid(); infeed.update(dt); outfeed.update(dt); };
+      return { scene, model, infeed, outfeed, fixtures, table, views, products, tick };
+    }
+
+    function uniqueGeometries(scene) {
+      const set = new Set();
+      scene.traverse((o) => { if (o.geometry) set.add(o.geometry.uuid); });
+      return set.size;
+    }
+
+    section('Băng tải vào');
+
+    test('sinh tại x = −1.85, chạy 0.20 m/s: 3 s → 0.60 m ± 1 %', () => {
+      const { model, infeed } = build({ autoRun: false });
+      const p = model.spawnBody();
+      assertNear(p.x, -1.85, 1e-12);
+      infeed.running = true;
+      steps(360, (dt) => infeed.update(dt));
+      assertNear(p.x - (-1.85), 0.60, 0.006);
+    });
+
+    test('cảm biến DI_11: dừng tại P1 x = −1.000 ± 0.5 mm sau ≈ 4.25 s; cữ chặn giữ chính xác', () => {
+      const { model, infeed } = build();
+      const p = model.spawnBody();
+      let t = 0;
+      let tStop = null;
+      for (let i = 0; i < 120 * 10; i++) {
+        infeed.update(DT); t += DT;
+        if (infeed.sensorActive && tStop === null) tStop = t;
+      }
+      assertNear(tStop, 4.25, 0.05, 'thời gian tới cảm biến');
+      assertNear(p.x, -1.000, 0.0005, 'vị trí dừng');
+      assertTrue(infeed.sensorActive, 'DI_11 phải giữ');
+      assertEq(infeed.running, false, 'băng dừng');
+      // Dù băng bị ép chạy tiếp, cữ chặn giữ thân đúng P1.
+      infeed.autoRun = false; infeed.running = true;
+      steps(240, (dt) => infeed.update(dt));
+      assertNear(p.x, -1.000, 1e-9, 'giữ tại cữ chặn');
+    });
+
+    test('khi thân được gắp đi, DI_11 nhả và băng chạy lại', () => {
+      const { model, infeed } = build({ autoSpawn: true });
+      steps(120 * 6, (dt) => infeed.update(dt));
+      const lead = infeed.leadAtP1();
+      assertTrue(!!lead && infeed.sensorActive);
+      model.debugDiscard(lead.id);
+      infeed.update(DT);
+      assertEq(infeed.sensorActive, false);
+      infeed.update(DT);
+      assertEq(infeed.running, true);
+    });
+
+    test('60 s chạy với gắp định kỳ: khoảng cách tâm–tâm ≥ 0.15 m, tối đa 3 thân trên băng', () => {
+      const { model, infeed } = build({ autoSpawn: true });
+      let minGap = Infinity;
+      let picks = 0;
+      for (let i = 0; i < 120 * 60; i++) {
+        infeed.update(DT);
+        if (i % (120 * 10) === 120 * 9) { const l = infeed.leadAtP1(); if (l) { model.debugDiscard(l.id); picks++; } }
+        const b = model.beltBodies();
+        assertTrue(b.length <= 3, 'quá 3 thân');
+        for (let k = 1; k < b.length; k++) minGap = Math.min(minGap, b[k - 1].x - b[k].x);
+      }
+      assertTrue(picks >= 4, `chỉ gắp ${picks} lần`);
+      assertTrue(minGap >= 0.15 - 1e-9, `khoảng cách nhỏ nhất ${minGap}`);
+      assertTrue(SPAWN_GAP >= 0.15);
+    });
+
+    test('camera chấm sau T_VISION = 0.8 s ± 1 bước; NG chỉ lộ ra sau khi chấm', () => {
+      const { model, infeed } = build();
+      const p = model.spawnBody();
+      p.isNG = true;
+      steps(120 * 6, (dt) => infeed.update(dt));
+      assertEq(p.inspected, false);
+      assertTrue(infeed.startInspection());
+      let n = 0;
+      while (!p.inspected && n < 1000) { infeed.update(DT); n++; }
+      assertNear(n * DT, 0.8, 1.5 * DT);
+      assertEq(infeed.visionBusy, false);
+    });
+
+    section('Sinh vật ngẫu nhiên có seed');
+
+    test('seed 42, 2000 thân: tỷ lệ NG ∈ [13 %, 17 %]; cùng seed → cùng dãy', () => {
+      const run1 = () => { const m = new CellModel({ rng: new Rng(42) }); return Array.from({ length: 2000 }, () => { const p = m.spawnBody(); const ng = p.isNG; m.debugDiscard(p.id); return ng; }); };
+      const a = run1(); const b = run1();
+      const ng = a.filter(Boolean).length / 2000;
+      assertTrue(ng >= 0.13 && ng <= 0.17, `NG = ${(ng * 100).toFixed(2)} %`);
+      assertTrue(a.every((v, i) => v === b[i]), 'dãy phải tái lập');
+    });
+
+    section('Băng tải ra & thùng carton');
+
+    test('thùng sinh tại x = 0.05, dừng tại C4 x = 0.400 ± 0.5 mm, DI_14 = 1; thùng tại C4 đứng yên', () => {
+      const { model, outfeed } = build();
+      outfeed.update(DT);
+      const c = model.cartonList()[0];
+      assertNear(c.x, 0.05 + 0.25 * DT, 1e-9);
+      assertEq(outfeed.di14, false);
+      for (let i = 0; i < 120 * 3; i++) outfeed.update(DT);
+      assertNear(c.x, 0.400, 0.0005);
+      assertEq(outfeed.di14, true);
+      assertEq(outfeed.running, false);
+    });
+
+    test('release: thùng ra tới x ≥ 1.55 thì bị xoá; thùng mới tới C4 đúng lúc (không kẹt)', () => {
+      const { model, outfeed } = build();
+      steps(120 * 3, (dt) => outfeed.update(dt));
+      const first = outfeed.carton();
+      assertTrue(!!first);
+      assertTrue(outfeed.release());
+      let shipped = false;
+      for (let i = 0; i < 120 * 15; i++) {
+        outfeed.update(DT);
+        if (!model.cartons.has(first.id)) shipped = true;
+        if (shipped && outfeed.di14) break;
+      }
+      assertTrue(shipped, 'thùng cũ phải rời băng');
+      assertEq(model.stats.cartonsShipped, 1);
+      assertTrue(outfeed.di14, 'thùng mới phải tới C4');
+      assertNear(outfeed.carton().x, 0.400, 0.0005);
+      assertEq(model.cartons.size, 1);
+    });
+
+    test('đóng 4 sản phẩm vào thùng rồi thả: okPacked tăng 4, sản phẩm bị xoá cùng thùng', () => {
+      const { model, outfeed } = build();
+      steps(120 * 3, (dt) => outfeed.update(dt));
+      const c = outfeed.carton();
+      for (let k = 0; k < 4; k++) assertTrue(!!model.debugPackInto(c.id));
+      assertEq(c.isFull, true);
+      assertEq(model.debugPackInto(c.id), null);
+      outfeed.release();
+      steps(120 * 12, (dt) => { model.ensureLid(); outfeed.update(dt); });
+      assertEq(model.stats.okPacked, 4);
+      assertEq(model.stats.cartonsShipped, 1);
+      const bodies = [...model.products.values()].filter((p) => p.kind === 'body');
+      assertEq(bodies.length, 0, 'không còn thân nào');
+      assertEq(model.validate().length, 0, model.validate().join('; '));
+    });
+
+    test('50 thùng liên tiếp: scene.children, số geometry và pool không tăng (không rò rỉ)', () => {
+      const ctx = build();
+      const { scene, model, outfeed, products } = ctx;
+      let base = null;
+      for (let n = 0; n < 50; n++) {
+        let guard = 0;
+        while (!outfeed.di14 && guard++ < 120 * 30) { ctx.tick(); products.sync(); }
+        assertTrue(outfeed.di14, `thùng ${n} không tới C4`);
+        const c = outfeed.carton();
+        for (let k = 0; k < 4; k++) model.debugPackInto(c.id);
+        products.sync();
+        outfeed.release();
+        guard = 0;
+        while (model.cartons.has(c.id) && guard++ < 120 * 30) { ctx.tick(); products.sync(); }
+        if (n === 2) base = { children: scene.children.length, geoms: uniqueGeometries(scene), pools: products.bodyPool.created + products.lidPool.created + products.cartonPool.created };
+      }
+      assertEq(model.stats.cartonsShipped, 50);
+      assertEq(model.stats.okPacked, 200);
+      assertEq(scene.children.length, base.children, 'scene.children');
+      assertEq(uniqueGeometries(scene), base.geoms, 'geometry');
+      assertEq(products.bodyPool.created + products.lidPool.created + products.cartonPool.created, base.pools, 'pool');
+      assertEq(model.validate().length, 0, model.validate().join('; '));
+    });
+
+    section('cellModel — sở hữu & chuyển chủ');
+
+    test('chuyển chủ sai bị từ chối (inBin → inNest, NG lên mâm, thiếu nắp, …)', () => {
+      const m = new CellModel({ rng: new Rng(1) });
+      const ng = m.spawnBody(); ng.isNG = true;
+      m.transfer(ng.id, OWNER.IN_TOOL, { tool: 'R1' });
+      assertThrows(() => m.transfer(ng.id, OWNER.IN_NEST, { nest: 0 }), 'NG không được lên mâm');
+      m.transfer(ng.id, OWNER.IN_BIN);
+      assertThrows(() => m.transfer(ng.id, OWNER.IN_NEST, { nest: 0 }), 'inBin → inNest');
+      assertThrows(() => m.transfer(ng.id, OWNER.IN_TOOL, { tool: 'R4' }), 'inBin → inTool');
+
+      const ok = m.spawnBody(); ok.isNG = false;
+      assertThrows(() => m.transfer(ok.id, OWNER.IN_NEST, { nest: 0 }), 'onBelt → inNest phải qua tool');
+      assertThrows(() => m.transfer(ok.id, OWNER.IN_BIN), 'OK không vào thùng phế');
+      m.transfer(ok.id, OWNER.IN_TOOL, { tool: 'R1' });
+      assertThrows(() => m.transfer(ok.id, OWNER.IN_CARTON, { carton: 'X', slot: 0 }), 'thiếu thùng/nắp');
+      m.transfer(ok.id, OWNER.IN_NEST, { nest: 2 });
+      const other = m.spawnBody(); other.isNG = false;
+      m.transfer(other.id, OWNER.IN_TOOL, { tool: 'R1' });
+      assertThrows(() => m.transfer(other.id, OWNER.IN_NEST, { nest: 2 }), 'nest đã có vật');
+      const lid = m.spawnLid();
+      assertThrows(() => m.transfer(lid.id, OWNER.ON_BODY, { body: ok.id }), 'nắp phải qua tool trước');
+      m.transfer(lid.id, OWNER.IN_TOOL, { tool: 'R2' });
+      assertThrows(() => m.transfer(lid.id, OWNER.IN_TOOL, { tool: 'R3' }), 'inTool → inTool');
+      m.transfer(lid.id, OWNER.ON_BODY, { body: ok.id });
+      assertEq(m.get(ok.id).lidId, lid.id);
+      const c = m.spawnCarton();
+      m.transfer(ok.id, OWNER.IN_TOOL, { tool: 'R4' });
+      m.transfer(ok.id, OWNER.IN_CARTON, { carton: c.id, slot: 1 });
+      assertEq(c.count, 1);
+      assertThrows(() => m.transfer(other.id, OWNER.IN_NEST, { nest: 0 }) && m.transfer(m.spawnBody().id, OWNER.IN_CARTON, { carton: c.id, slot: 1 }), 'slot đã có vật / thiếu nắp');
+    });
+
+    test('mỗi vật đúng 1 owner; thùng phế giữ tối đa BIN_CAPACITY nhưng thống kê đếm đủ; validate() sạch', () => {
+      const m = new CellModel({ rng: new Rng(5) });
+      for (let i = 0; i < 20; i++) {
+        const p = m.spawnBody(); p.isNG = true;
+        m.transfer(p.id, OWNER.IN_TOOL, { tool: 'R1' });
+        m.transfer(p.id, OWNER.IN_BIN);
+      }
+      assertEq(m.stats.ngBinned, 20);
+      assertEq(m.binList.length, BIN_CAPACITY);
+      assertEq(m.validate().length, 0, m.validate().join('; '));
+      const kinds = new Set([...m.products.values()].map((p) => p.owner.kind));
+      assertEq([...kinds].join(), OWNER.IN_BIN);
+    });
+
+    test('model chạy được không cần DOM/Three (headless): 20 000 bước băng tải + thùng', () => {
+      const m = new CellModel({ rng: new Rng(42) });
+      const inf = new InfeedBelt(m, { autoSpawn: true, autoVision: true });
+      const out = new OutfeedBelt(m);
+      for (let i = 0; i < 20000; i++) {
+        m.ensureLid(); inf.update(DT); out.update(DT);
+        if (i % 600 === 599) { const l = inf.leadAtP1(); if (l) m.debugDiscard(l.id); }
+      }
+      assertEq(m.validate().length, 0);
+      assertTrue(m.stats.spawned > 10);
+    });
+
+    section('View: vị trí mesh khớp model & config');
+
+    test('thân trên băng: vị trí thế giới = (x_model, 0.80, 0); NG lộ nhãn sau khi chấm', () => {
+      const { scene, model, infeed, products } = build({ autoVision: true });
+      const p = model.spawnBody(); p.isNG = true;
+      steps(120 * 7, (dt) => infeed.update(dt));
+      products.sync();
+      scene.updateMatrixWorld(true);
+      const v = products.views.get(p.id);
+      const w = v.getWorldPosition(new THREE.Vector3());
+      assertNear(w.x, -1.0, 0.0005); assertNear(w.y, C.WORK_Y, 1e-9); assertNear(w.z, 0, 1e-9);
+      assertEq(v.userData.tag.visible, true, 'nhãn NG');
+    });
+
+    test('sản phẩm trong thùng: tâm ô k đúng cartonSlot(k) (≤ 1e-6) khi thùng ở C4', () => {
+      const { scene, model, outfeed, products } = build();
+      steps(120 * 3, (dt) => outfeed.update(dt));
+      const c = outfeed.carton();
+      const ids = [];
+      for (let k = 0; k < 4; k++) ids.push(model.debugPackInto(c.id).id);
+      products.sync();
+      scene.updateMatrixWorld(true);
+      ids.forEach((id, k) => {
+        const w = products.views.get(id).getWorldPosition(new THREE.Vector3());
+        const s = C.cartonSlot(k);
+        assertNear(w.x, s.x, 1e-6, `ô ${k}.x`); assertNear(w.y, s.y, 1e-6, `ô ${k}.y`); assertNear(w.z, s.z, 1e-6, `ô ${k}.z`);
+      });
+      // đáy sản phẩm Y = 0.804, khoảng cách tâm–tâm 0.07
+      const a = products.views.get(ids[0]).getWorldPosition(new THREE.Vector3());
+      const b = products.views.get(ids[1]).getWorldPosition(new THREE.Vector3());
+      assertNear(a.distanceTo(b), 0.07, 1e-6);
+    });
+
+    test('nắp trên khay LP đúng (0.36, 0.80, −0.70); nắp trên thân nằm ở đỉnh thân (y + 0.030)', () => {
+      const { scene, model, products } = build();
+      const lid = model.ensureLid();
+      products.sync(); scene.updateMatrixWorld(true);
+      const w = products.views.get(lid.id).getWorldPosition(new THREE.Vector3());
+      assertNear(w.x, 0.36, 1e-9); assertNear(w.y, 0.80, 1e-9); assertNear(w.z, -0.70, 1e-9);
+      const body = model.spawnBody(); body.isNG = false;
+      model.transfer(body.id, OWNER.IN_TOOL, { tool: 'R1' });
+      model.transfer(body.id, OWNER.IN_NEST, { nest: 0 });
+      model.transfer(lid.id, OWNER.IN_TOOL, { tool: 'R2' });
+      model.transfer(lid.id, OWNER.ON_BODY, { body: body.id });
+      products.sync(); scene.updateMatrixWorld(true);
+      const wl = products.views.get(lid.id).getWorldPosition(new THREE.Vector3());
+      assertNear(wl.x, -0.30, 1e-9); assertNear(wl.y, 0.83, 1e-9); assertNear(wl.z, 0, 1e-9);
+    });
+
+    section('Vị trí thiết bị & không giao vùng robot lạ (§4.3, §4.9)');
+
+    function rectOf(obj) {
+      obj.updateWorldMatrix(true, true);
+      const b = new THREE.Box3().setFromObject(obj);
+      return { xMin: b.min.x, xMax: b.max.x, zMin: b.min.z, zMax: b.max.z, yMin: b.min.y, yMax: b.max.y };
+    }
+    const overlaps = (rect) => C.ZONES.filter((z) => aabbGap(rect, z) < 0).map((z) => z.id);
+
+    test('băng vào chỉ giao Z1 (và chứa P1); băng ra chỉ giao Z4 (và chứa C4)', () => {
+      const { views } = build();
+      const inf = rectOf(views.infeed.group.getObjectByName('infeed:beltTop'));
+      assertEq(overlaps(inf).join(), 'Z1');
+      assertTrue(inf.xMin <= -1.95 + 1e-6 && inf.xMax >= -0.92 - 1e-6 && Math.abs(inf.zMax - 0.07) < 1e-6);
+      const out = rectOf(views.outfeed.group.getObjectByName('outfeed:beltTop'));
+      assertEq(overlaps(out).join(), 'Z4');
+      assertNear(out.xMin, -0.05, 1e-6); assertNear(out.xMax, 1.65, 1e-6); assertNear(out.zMin, 0.99, 1e-6); assertNear(out.zMax, 1.21, 1e-6);
+      assertTrue(C.INFEED.p1.x >= inf.xMin && C.INFEED.p1.x <= inf.xMax);
+      assertTrue(C.OUTFEED.c4.x >= out.xMin && C.OUTFEED.c4.x <= out.xMax);
+    });
+
+    test('thùng phế & khay nắp nằm trong vùng robot sở hữu (R1 / R2) và không giao vùng khác', () => {
+      const { fixtures } = build();
+      const bin = rectOf(fixtures.bin.group);
+      assertEq(overlaps(bin).join(), 'Z1');
+      const z1 = C.zoneOf('R1');
+      assertTrue(bin.xMin >= z1.xMin && bin.xMax <= z1.xMax && bin.zMin >= z1.zMin && bin.zMax <= z1.zMax, 'bin ⊂ Z1');
+      const binFloor = rectOf(fixtures.bin.group.getObjectByName('bin:floor')); // bỏ qua nhãn dán khi tính tâm
+      assertNear((binFloor.xMin + binFloor.xMax) / 2, -1.05, 1e-6); assertNear((binFloor.zMin + binFloor.zMax) / 2, -0.40, 1e-6);
+      assertNear(bin.yMax, 0.90, 1e-6, 'miệng thùng phế cao 0.10 so với mặt làm việc');
+      const mag = rectOf(fixtures.magazine.group);
+      assertEq(overlaps(mag).join(), 'Z2');
+      const z2 = C.zoneOf('R2');
+      assertTrue(mag.xMin >= z2.xMin && mag.xMax <= z2.xMax && mag.zMin >= z2.zMin && mag.zMax <= z2.zMax, 'magazine ⊂ Z2');
+      const plate = rectOf(fixtures.magazine.group.getObjectByName('magazine:plate'));
+      assertNear((plate.xMin + plate.xMax) / 2, 0.36, 1e-6); assertNear((plate.zMin + plate.zMax) / 2, -0.70, 1e-6);
+    });
+
+    test('trụ camera, đèn tháp, tủ PLC, hộp cấp thùng không nằm trong bất kỳ vùng robot nào', () => {
+      const { views, fixtures } = build();
+      const parts = {
+        'camera post': views.infeed.group.getObjectByName('infeed:camera:post'),
+        'tower': fixtures.tower.group,
+        'cabinet': fixtures.cabinet.group,
+        'carton magazine': views.outfeed.group.getObjectByName('outfeed:cartonMagazine'),
+      };
+      for (const [name, o] of Object.entries(parts)) assertEq(overlaps(rectOf(o)).join(), '', `${name} giao vùng ${overlaps(rectOf(o))}`);
+      // Cần ngang + thân camera cao hơn SCARA (≤ 1.10) nên không cản R1 dù nằm trên Z1.
+      for (const n of ['infeed:camera:arm', 'infeed:camera:head']) {
+        assertTrue(rectOf(views.infeed.group.getObjectByName(n)).yMin >= 1.20, `${n} phải ≥ 1.20 m`);
+      }
+      const lens = views.infeed.group.getObjectByName('infeed:camera:lens');
+      assertNear(lens.position.x, -1.0, 1e-9);
+      assertTrue(Math.abs(rectOf(views.infeed.group.getObjectByName('infeed:camera:post')).zMin + 0.02 - 0.30) < 1e-6, 'trụ camera tại z = +0.30');
+    });
+
+    test('cảm biến quang đúng x = −0.97, cữ chặn đúng x = −0.95, camera nhìn xuống P1', () => {
+      const { views } = build();
+      const beam = views.infeed.group.getObjectByName('infeed:beam');
+      assertNear(beam.position.x, -0.97, 1e-9);
+      assertNear(views.infeed.group.getObjectByName('infeed:stopper').position.x, -0.95, 1e-9);
+      assertNear(views.infeed.group.getObjectByName('infeed:camera:lens').position.z, 0, 1e-9);
+    });
+
+    section('Hiệu năng');
+
+    test('draw call < 150 với toàn bộ thiết bị + sản phẩm', () => {
+      let renderer;
+      try {
+        renderer = new THREE.WebGLRenderer({ canvas: document.createElement('canvas'), antialias: false });
+      } catch (e) { throw new Error(`Không tạo được WebGL: ${e.message}`); }
+      renderer.setSize(640, 360, false);
+      const ctx = build({ autoSpawn: true, autoVision: true });
+      steps(120 * 8, (dt) => ctx.tick(dt));
+      const c = ctx.outfeed.carton();
+      if (c) for (let k = 0; k < 3; k++) ctx.model.debugPackInto(c.id);
+      ctx.products.sync();
+      const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.05, 50);
+      cam.position.set(0.9, 2.4, 3.2); cam.lookAt(-0.1, 0.85, 0.15);
+      renderer.render(ctx.scene, cam);
+      const calls = renderer.info.render.calls;
+      assertTrue(calls > 0 && calls < 150, `draw call = ${calls}`);
+      renderer.dispose();
+    });
+
+    await run();
+  </script>
+</body>
+</html>

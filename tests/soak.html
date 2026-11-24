@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Soak test · AUTO DEMO dài hạn (headless)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Soak test — AUTO DEMO headless (mặc định 30 phút mô phỏng; <code>?minutes=120</code> cho bản đầy đủ, <code>?seed=N</code>)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { ROBOT_IDS, SIM_DT } from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { computeCounters } from '../js/ui/tabOverview.js';
+
+    const q = new URLSearchParams(location.search);
+    const MINUTES = Number(q.get('minutes') || 30);
+    const SEED = q.has('seed') ? Number(q.get('seed')) : 42;
+    const out = document.getElementById('out');
+    const sim = new Sim({ seed: SEED });
+    sim.demo.setEnabled(true);
+
+    const problems = [];
+    const check = (cond, msg) => { if (!cond && problems.length < 20) problems.push(`[t=${(sim.time / 60).toFixed(1)} phút] ${msg}`); };
+    const heap = () => (performance.memory ? performance.memory.usedJSHeapSize / 1048576 : null);
+    let heapRef = null;
+    const t0 = performance.now();
+    let minute = 0;
+
+    function oneMinute() {
+      const n = Math.round(60 / SIM_DT);
+      for (let i = 0; i < n; i++) sim.step(SIM_DT);
+      minute++;
+      const { plc, model, udp } = sim;
+      check(sim.zoneGuard.count === 0, `vi phạm vùng ${sim.zoneGuard.count}`);
+      check(plc.alarm === null, `báo động ${plc.alarm}`);
+      check(plc.state === 'RUN', `PLC ${plc.state}`);
+      check(model.validate().length === 0, `bất biến cellModel: ${model.validate().join('; ')}`);
+      const c = computeCounters(model, plc);
+      check(c.total === c.ok + c.ng + c.wip && c.wip >= 0 && c.wip <= 12, `bảo toàn vật: ${JSON.stringify(c)}`);
+      check(model.stats.okPacked === model.stats.cartonsShipped * 4, 'mỗi thùng ra đúng 4 sản phẩm');
+      check(ROBOT_IDS.every((id) => !sim.yrcs[id].fault), 'robot lỗi');
+      check(plc.cycleTimes.every((t) => t < 30), `có chu kỳ > 30 s: ${Math.max(...plc.cycleTimes).toFixed(1)}`);
+      check(udp.log.length <= 48 && plc.alarms.length <= 200 && sim.io.history.length <= 400 && udp._queue.length < 16 && model.products.size < 40, 'cấu trúc dữ liệu không bị phình');
+      check(ROBOT_IDS.every((id) => udp.links[id].state === 'CONNECTED'), 'UDP mất liên kết');
+      if (minute === 2) heapRef = heap();
+      const h = heap();
+      out.textContent = [
+        `Tiến độ: ${minute}/${MINUTES} phút mô phỏng · thực ${((performance.now() - t0) / 1000).toFixed(0)} s`,
+        `chu kỳ ${plc.cycles} · sinh ${c.total} · OK ${c.ok} · NG ${c.ng} (${c.ngRate.toFixed(1)} %) · thùng ra ${c.cartons} · đang xử lý ${c.wip}`,
+        `vi phạm vùng ${sim.zoneGuard.count} · UDP tx R1=${udp.links.R1.tx} · heap ${h === null ? 'n/a' : `${h.toFixed(1)} MB`}`,
+        problems.length ? `\nVẤN ĐỀ:\n${problems.join('\n')}` : '',
+      ].join('\n');
+      if (minute < MINUTES) { setTimeout(oneMinute, 0); return; }
+      const c2 = computeCounters(model, plc);
+      if (c2.total >= 200) check(c2.ngRate >= 12 && c2.ngRate <= 18, `tỷ lệ NG ${c2.ngRate.toFixed(1)} % ngoài [12, 18]`);
+      const hEnd = heap();
+      if (heapRef !== null && hEnd !== null) check(hEnd <= heapRef * 1.5 + 20, `heap tăng ${heapRef.toFixed(1)} → ${hEnd.toFixed(1)} MB`);
+      const ok = problems.length === 0;
+      out.className = ok ? 'ok' : 'bad';
+      out.textContent += `\n\n${ok ? 'ĐẠT' : 'CÓ LỖI'} — ${MINUTES} phút mô phỏng AUTO DEMO, seed ${SEED}`;
+      window.__TEST_RESULT__ = { passed: ok ? 1 : 0, failed: ok ? 0 : 1, failures: problems.map((m) => ({ name: m, error: '' })) };
+    }
+    setTimeout(oneMinute, 0);
+  </script>
+</body>
+</html>

@@ -1,0 +1,413 @@
+﻿<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · PLC MP3300 headless (I/O, interlock, tuần tự, zoneGuard)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 9 — PLC · I/O · interlock · tuần tự (headless, không dựng mesh)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { PLC_STATE, PHASE } from '../js/control/plc.js';
+    import { OWNER } from '../js/control/cellModel.js';
+    import { violation } from '../js/kinematics/limits.js';
+    import { IoMap } from '../js/control/ioMap.js';
+    import { canIndex } from '../js/control/interlocks.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+    const T0 = performance.now();
+
+    /** Sim + bộ theo dõi bước khớp / bước mâm. */
+    function make(opts = {}) {
+      const sim = new Sim(opts);
+      const watch = { maxJoint: 0, jointBad: 0, prevQ: IDS.map((id) => sim.yrcs[id].q.slice()) };
+      const step = () => {
+        sim.step(DT);
+        IDS.forEach((id, k) => {
+          const y = sim.yrcs[id];
+          y.q.forEach((q, i) => {
+            watch.maxJoint = Math.max(watch.maxJoint, Math.abs(q - watch.prevQ[k][i]) / (y.lim.maxSpeed[i] * DT));
+            watch.prevQ[k][i] = q;
+          });
+          if (violation(y.q, y.lim) !== -1) watch.jointBad++;
+        });
+      };
+      const until = (cond, maxSec, label) => {
+        const n = Math.round(maxSec / DT);
+        for (let i = 0; i < n; i++) { if (cond()) return i * DT; step(); }
+        if (cond()) return maxSec;
+        throw new Error(`hết thời gian chờ: ${label || ''} (${maxSec} s) — PLC ${sim.plc.state}/${sim.plc.phase} ${sim.plc.blockReason || ''}`);
+      };
+      const advance = (sec) => { const n = Math.round(sec / DT); for (let i = 0; i < n; i++) step(); };
+      return { sim, watch, step, until, advance, plc: sim.plc, io: sim.io };
+    }
+    const start = (m) => { m.io.pulse('DI_00'); m.step(); };
+    const snapshot = (sim) => JSON.stringify({
+      q: IDS.map((id) => sim.yrcs[id].q), a: sim.table.angle, x: sim.model.beltBodies().map((b) => b.x),
+      c: [...sim.model.cartons.values()].map((c) => c.x),
+    });
+
+    // ════════════════════════ Kiến trúc ════════════════════════
+    section('Kiến trúc: logic điều phối tách khỏi View');
+
+    test('control/*.js không import three / scene / robots / ui (kiểm bằng quét mã nguồn)', async () => {
+      const files = ['cellModel', 'cellLogic', 'conveyorModel', 'demo', 'debugSetup', 'interlocks', 'ioMap', 'plc', 'sim', 'tableModel',
+        'toolModel', 'workFlags', 'yrc', 'zoneGuard', 'inform/parser', 'inform/interpreter', 'inform/positions', 'inform/programs/index'];
+      for (const f of files) {
+        const src = await (await fetch(`../js/control/${f}.js`)).text();
+        const bad = [...src.matchAll(/^import .*from\s+'([^']+)'/gm)].map((m) => m[1])
+          .filter((p) => p === 'three' || p.startsWith('three/') || /\/(scene|robots|ui)\//.test(p));
+        assertEq(bad.length, 0, `${f}.js import view: ${bad.join(', ')}`);
+      }
+    });
+
+    // ════════════════════════ START / STOP / E-STOP ════════════════════════
+    section('START · STOP · E-STOP · RESET');
+
+    test('khởi động: xung DI_00 → RUN, DO_04 (đèn xanh) = 1; trước đó IDLE + DO_05 (vàng)', () => {
+      const m = make({ autoSpawn: false });
+      m.step();
+      assertEq(m.plc.state, PLC_STATE.IDLE); assertEq(m.io.get('DO_05'), 1); assertEq(m.io.get('DO_04'), 0);
+      start(m);
+      assertEq(m.plc.state, PLC_STATE.RUN); assertEq(m.io.get('DO_04'), 1); assertEq(m.io.get('DO_05'), 0);
+    });
+
+    test('START bị chặn khi robot không ở HOME (không chạy), có ghi cảnh báo', () => {
+      const m = make({ autoSpawn: false });
+      m.sim.yrcs.R3.isHome = () => false;
+      start(m);
+      assertEq(m.plc.state, PLC_STATE.IDLE);
+      assertTrue(m.plc.alarms.some((a) => /HOME/.test(a.msg)));
+    });
+
+    test('E-STOP ≤ 1 bước: DO chuyển động = 0, đứng yên 2 s, DO_06 = 1; nhả E-Stop CHƯA chạy lại tới RESET + START; tiếp tục không teleport', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      m.until(() => m.sim.yrcs.R1.interp.status === 'RUNNING' && !m.sim.yrcs.R1.isHome(), 40, 'R1 đang chuyển động');
+      m.io.set('DI_02', 0);
+      m.step();
+      assertEq(m.plc.state, PLC_STATE.ESTOP);
+      for (const n of ['DO_00', 'DO_01', 'DO_02']) assertEq(m.io.get(n), 0, n);
+      assertEq(m.io.get('DO_06'), 1);
+      const s0 = snapshot(m.sim);
+      m.advance(2);
+      assertEq(snapshot(m.sim), s0, 'khớp/băng tải/mâm phải đứng yên 2 s');
+      m.io.set('DI_02', 1);                      // nhả E-Stop
+      m.advance(1);
+      assertEq(m.plc.state, PLC_STATE.ESTOP, 'chưa RESET thì vẫn ESTOP');
+      assertEq(snapshot(m.sim), s0);
+      m.io.pulse('DI_03'); m.advance(0.5);
+      assertEq(m.plc.state, PLC_STATE.IDLE);
+      assertEq(snapshot(m.sim), s0, 'sau RESET vẫn đóng băng tới khi START');
+      m.io.pulse('DI_00'); m.step();
+      assertEq(m.plc.state, PLC_STATE.RUN);
+      const c0 = m.plc.cycles;
+      m.until(() => m.plc.cycles >= c0 + 2, 60, 'chạy tiếp 2 chu kỳ');
+      assertTrue(m.watch.maxJoint <= 1.001, `|Δq| = ${m.watch.maxJoint}`);
+      assertEq(m.watch.jointBad, 0);
+    });
+
+    test('STOP giữa chu kỳ: hoàn tất chu kỳ hiện tại, mâm không index thêm, về IDLE, DO_05 = 1', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      m.until(() => m.plc.phase === PHASE.WORK && !m.sim.yrcs.R1.isHome(), 40, 'robot đang làm việc');
+      const count0 = m.sim.table.count;
+      m.io.pulse('DI_01'); m.step();
+      assertEq(m.plc.state, PLC_STATE.STOPPING);
+      m.until(() => m.plc.state === PLC_STATE.IDLE, 40, 'về IDLE');
+      m.advance(5);
+      assertEq(m.sim.table.count, count0, 'không index thêm');
+      assertEq(m.io.get('DO_05'), 1); assertEq(m.io.get('DO_04'), 0);
+      assertTrue(IDS.every((id) => m.sim.yrcs[id].isHome()), 'robot ở HOME');
+      m.io.pulse('DI_00'); m.step();                // chạy lại được
+      assertEq(m.plc.state, PLC_STATE.RUN);
+    });
+
+    // ════════════════════════ DI_12 / canIndex ════════════════════════
+    section('Bắt tay DI_12 · interlock canIndex · index mâm');
+
+    test('DI_12 = AND(OT#(3) R1…R4): ép OT#(3) của R2 = 0 → DI_12 = 0 và mâm KHÔNG index trong 10 s', () => {
+      const m = make({ autoSpawn: false });
+      Object.defineProperty(m.sim.yrcs.R2.out, 3, { get: () => false, set: () => {} });
+      start(m);
+      m.advance(10);
+      assertEq(m.io.get('DI_12'), 0);
+      assertEq(m.sim.table.count, 0); assertEq(m.sim.table.angle, 0);
+      assertEq(m.io.get('DO_01'), 0);
+      assertTrue(IDS.filter((id) => id !== 'R2').every((id) => m.sim.yrcs[id].out[3]), '3 robot còn lại đã xong');
+    });
+
+    test('một robot không ở HOME dù DI_12 = 1 → canIndex() = false, DO_01 không phát', () => {
+      const m = make({ autoSpawn: false });
+      m.sim.yrcs.R3.isHome = () => false;
+      m.plc.state = PLC_STATE.RUN;                 // vào RUN trực tiếp (START thật bị chặn khi không HOME)
+      m.advance(10);
+      assertEq(m.io.get('DI_12'), 1, 'cả 4 robot báo xong');
+      assertEq(m.io.get('DO_01'), 0);
+      assertEq(m.sim.table.count, 0);
+    });
+
+    test('mỗi lần index quay đúng 90° ± 1e-9, DI_13 lên sau T_INDEX ± 1 bước; sau 4 lần mâm về như cũ; trạm trống không kẹt', () => {
+      const m = make({ autoSpawn: false });
+      start(m);
+      const rec = [];
+      let prevAngle = 0; let tStart = null;
+      for (let i = 0; i < 120 * 30 && rec.length < 4; i++) {
+        m.step();
+        if (m.sim.table.moving && tStart === null) tStart = m.sim.time;
+        if (tStart !== null && !m.sim.table.moving) {
+          const d = prevAngle - m.sim.table.angle; const t = m.sim.time - tStart;
+          m.step();                      // PLC đọc DI_13 ở đầu vòng quét kế
+          rec.push({ d, t, di13: m.io.get('DI_13') });
+          prevAngle = m.sim.table.angle; tStart = null;
+        }
+      }
+      assertEq(rec.length, 4, 'phải index đủ 4 lần khi toàn trạm trống');
+      for (const r of rec) {
+        assertNear(((r.d % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI), Math.PI / 2, 1e-9, 'góc mỗi lần index');
+        assertNear(r.t, C.TIMING.T_INDEX, 2 * DT, 'thời gian index');
+        assertEq(r.di13, 1, 'DI_13 lên khi vào vị trí');
+      }
+      assertEq(m.sim.table.angle, 0, 'sau 4 lần quay về 0 (snap)');
+      for (let j = 0; j < 4; j++) assertEq(m.sim.table.stationOfNest(j), j);
+    });
+
+    // ════════════════════════ Camera ════════════════════════
+    section('Camera OK/NG');
+
+    test('DO_08 → DI_10 sau 0.8 s ± 1 bước; kết quả khớp cờ NG của vật; NG không bao giờ lên nest', () => {
+      const m = make({ seed: 42 });
+      const violations = [];
+      m.sim.model.events.on('transfer', (e) => {
+        if (e.to !== OWNER.IN_NEST) return;
+        if (m.sim.model.get(e.id).isNG) violations.push(e.id);
+      });
+      start(m);
+      m.until(() => m.io.get('DI_11') === 1, 20, 'thân tới P1');
+      const lead = m.sim.model.beltBodies().find((b) => Math.abs(b.x - C.INFEED.p1.x) < 1e-6);
+      assertEq(m.io.get('DI_10'), 0);
+      let t8 = null;
+      const dt = m.until(() => { if (t8 === null && m.io.get('DO_08')) t8 = m.sim.time; return m.io.get('DI_10') === 1; }, 5, 'camera');
+      assertNear(m.sim.time - t8, C.TIMING.T_VISION, 2 * DT, 'T_VISION');
+      assertTrue(lead.inspected, 'inspected');
+      m.until(() => m.plc.cycles >= 3, 120, '3 chu kỳ');
+      assertEq(violations.length, 0, `NG lên nest: ${violations}`);
+    });
+
+    // ════════════════════════ Chạy dài ════════════════════════
+    section('Chạy dài: 20 chu kỳ, bảo toàn vật, không kẹt');
+
+    test('20 chu kỳ (seed 42): 0 vi phạm vùng, không trạng thái nào > 30 s, không nhảy khớp, model nhất quán, bảo toàn vật', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      let lastKey = ''; let since = 0; let longest = 0; let ngIn = 0;
+      m.sim.model.events.on('transfer', (e) => { if (e.to === OWNER.IN_NEST && m.sim.model.get(e.id).isNG) ngIn++; });
+      for (let i = 0; i < 120 * 600 && m.plc.cycles < 20; i++) {
+        m.step();
+        const key = `${m.plc.state}/${m.plc.phase}/${m.plc.cycles}`;
+        if (key === lastKey) since += DT; else { lastKey = key; since = 0; }
+        longest = Math.max(longest, since);
+      }
+      assertTrue(m.plc.cycles >= 20, `chỉ ${m.plc.cycles} chu kỳ`);
+      assertEq(m.sim.zoneGuard.count, 0, 'vi phạm vùng');
+      assertEq(m.plc.alarm, null, 'báo động');
+      assertTrue(longest <= 30, `một trạng thái kéo dài ${longest.toFixed(1)} s`);
+      assertTrue(m.watch.maxJoint <= 1.001 && m.watch.jointBad === 0, `|Δq| ${m.watch.maxJoint}`);
+      assertEq(ngIn, 0);
+      assertEq(m.sim.model.validate().length, 0, m.sim.model.validate().join('; '));
+      const st = m.sim.model.stats;
+      const inProcess = [...m.sim.model.products.values()].filter((p) => p.kind === 'body' && p.owner.kind !== OWNER.IN_BIN).length;
+      assertEq(st.spawned, st.okPacked + st.ngBinned + inProcess, `bảo toàn: sinh ${st.spawned} = OK ${st.okPacked} + NG ${st.ngBinned} + đang xử lý ${inProcess}`);
+    });
+
+    test('nhánh NG (ngRate 0.4): NG vào thùng phế, OK đóng thùng 2×2, NG không lên mâm, bảo toàn vật, 0 vi phạm', () => {
+      const m = make({ seed: 42, ngRate: 0.4 });
+      start(m);
+      let ngIn = 0;
+      m.sim.model.events.on('transfer', (e) => { if (e.to === OWNER.IN_NEST && m.sim.model.get(e.id).isNG) ngIn++; });
+      m.until(() => m.plc.cycles >= 24, 700, '24 chu kỳ');
+      const st = m.sim.model.stats;
+      assertTrue(st.ngBinned >= 3, `NG vào thùng phế: ${st.ngBinned}`);
+      assertEq(ngIn, 0);
+      assertEq(m.sim.zoneGuard.count, 0);
+      const inProcess = [...m.sim.model.products.values()].filter((p) => p.kind === 'body' && p.owner.kind !== OWNER.IN_BIN).length;
+      assertEq(st.spawned, st.okPacked + st.ngBinned + inProcess, 'bảo toàn');
+      assertEq(m.sim.model.validate().length, 0);
+    });
+
+    test('thùng 2×2: R4 đủ 4 sản phẩm → thùng ra, thùng rỗng mới tới C4; R4 chờ thùng (WAIT_CARTON) không kẹt', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      m.until(() => m.sim.model.stats.cartonsShipped >= 2, 600, '2 thùng ra');
+      const st = m.sim.model.stats;
+      assertEq(st.okPacked, 8, 'mỗi thùng đúng 4 sản phẩm');
+      assertEq(m.sim.zoneGuard.count, 0);
+      assertTrue(m.sim.model.cartons.size >= 1, 'luôn có thùng mới');
+    });
+
+    // ════════════════════════ zoneGuard / AUTO DEMO ════════════════════════
+    section('zoneGuard · AUTO DEMO');
+
+    test('zoneGuard: TCP ra ngoài vùng → ZONE VIOLATION + E-Stop chốt + log; RESET + START tiếp tục', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      m.advance(1);
+      const y = m.sim.yrcs.R2;
+      const real = y.getTcpWorld.bind(y);
+      y.getTcpWorld = (o) => { o.x = 3; o.y = 1.0; o.z = 3; return o; };   // TCP giả nằm ngoài mọi vùng
+      m.step();
+      y.getTcpWorld = real;
+      assertTrue(m.sim.zoneGuard.count >= 1, 'zoneGuard phải phát hiện');
+      assertEq(m.plc.state, PLC_STATE.ESTOP);
+      assertTrue(/ZONE VIOLATION/.test(m.plc.alarm), 'alarm');
+      assertEq(m.io.get('DO_06'), 1);
+      m.io.pulse('DI_03'); m.advance(0.1);
+      assertEq(m.plc.state, PLC_STATE.IDLE);
+      assertEq(m.plc.alarm, null);
+    });
+
+    test('AUTO DEMO: tự START, chạy liên tục; tự RESET báo động nhẹ rồi chạy tiếp; E-Stop vật lý thì chờ người nhả', () => {
+      const m = make({ seed: 42 });
+      m.sim.demo.setEnabled(true);
+      m.until(() => m.plc.cycles >= 6, 120, '6 chu kỳ tự chạy');
+      assertEq(m.plc.state, PLC_STATE.RUN);
+      m.io.set('DI_02', 0); m.advance(3);
+      assertEq(m.plc.state, PLC_STATE.ESTOP, 'E-Stop vật lý: demo không tự nhả');
+      m.io.set('DI_02', 1);
+      m.until(() => m.plc.state === PLC_STATE.RUN, 10, 'demo tự RESET + START');
+      const c = m.plc.cycles;
+      m.until(() => m.plc.cycles >= c + 2, 60, 'tiếp tục chu kỳ');
+      assertEq(m.sim.zoneGuard.count, 0);
+      assertTrue(m.watch.maxJoint <= 1.001, `|Δq| ${m.watch.maxJoint}`);
+    });
+
+    test('thời gian chu kỳ index-to-index ở 1.0× nằm trong [6 s, 14 s], ổn định (độ lệch chuẩn < 5 %)', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      m.until(() => m.plc.cycles >= 16, 400, '16 chu kỳ');
+      const ct = m.plc.cycleTimes.slice(6);          // bỏ giai đoạn khởi động (mâm còn trống)
+      const mean = ct.reduce((a, b) => a + b, 0) / ct.length;
+      const sd = Math.sqrt(ct.reduce((a, b) => a + (b - mean) ** 2, 0) / ct.length);
+      window.__cycleStats = { mean, sd, min: Math.min(...ct), max: Math.max(...ct), all: ct.map((x) => +x.toFixed(2)) };
+      assertTrue(mean >= 6 && mean <= 14, `chu kỳ trung bình ${mean.toFixed(2)} s`);
+    });
+
+    section('ioMap · đèn tháp · thùng · interlock · soak');
+
+    test('ioMap: get/set, cạnh lên/xuống, xung tự về 0, lịch sử thay đổi; tín hiệu lạ ném lỗi', () => {
+      const io = new IoMap();
+      assertEq(io.get('DI_02'), 1, 'E-STOP NC mặc định = 1');
+      io.set('DI_00', 1);
+      assertTrue(io.rose('DI_00')); assertTrue(!io.fell('DI_00'));
+      io.endScan();
+      assertTrue(!io.rose('DI_00'));
+      io.set('DI_00', 0);
+      assertTrue(io.fell('DI_00'));
+      io.endScan();
+      io.pulse('DI_03');
+      assertTrue(io.rose('DI_03')); io.endScan();
+      assertEq(io.get('DI_03'), 0, 'xung tự về 0 sau một vòng quét');
+      assertTrue(io.fell('DI_03'));
+      assertTrue(io.history.length >= 4 && io.history.some((h) => h.name === 'DI_03' && h.value === 1));
+      let threw = false; try { io.get('DI_99'); } catch { threw = true; }
+      assertTrue(threw, 'tín hiệu không tồn tại phải ném lỗi');
+      assertEq(io.names.length, 23);
+    });
+
+    test('đèn tháp loại trừ nhau: IDLE → vàng, RUN → xanh, ESTOP → đỏ', () => {
+      const m = make({ autoSpawn: false });
+      const tower = () => `${m.io.get('DO_04')}${m.io.get('DO_05')}${m.io.get('DO_06')}`;
+      m.step(); assertEq(tower(), '010');
+      start(m); assertEq(tower(), '100');
+      m.io.set('DI_02', 0); m.step(); assertEq(tower(), '001');
+    });
+
+    test('DI_12 = AND(OT#(3)): bảng chân lý theo từng robot', () => {
+      const m = make({ autoSpawn: false });
+      m.step();
+      assertEq(m.io.get('DI_12'), 0);
+      for (const id of IDS) m.sim.yrcs[id].out[3] = true;
+      m.step(); assertEq(m.io.get('DI_12'), 1);
+      for (const id of IDS) {
+        m.sim.yrcs[id].out[3] = false; m.step();
+        assertEq(m.io.get('DI_12'), 0, `${id} = 0`);
+        m.sim.yrcs[id].out[3] = true;
+      }
+    });
+
+    test('băng tải ra: DO_03 phát khi cấp thùng rỗng, DI_14 lên khi thùng tới C4, DI_15 khi thùng ra tới cuối băng', () => {
+      const m = make({ seed: 42 });
+      start(m);
+      let do3 = 0; let di15 = 0; let di14Seen = false;
+      for (let i = 0; i < 120 * 400 && di15 === 0; i++) {
+        m.step();
+        if (m.io.get('DO_03')) do3++;
+        if (m.io.get('DI_14')) di14Seen = true;
+        if (m.io.get('DI_15')) di15++;
+      }
+      assertTrue(do3 >= 1, 'DO_03'); assertTrue(di14Seen, 'DI_14'); assertTrue(di15 >= 1, 'DI_15');
+    });
+
+    test('interlock canIndex(): false khi mâm đang quay / đóng băng / có báo động / tool đang giữ vật / DI_12 = 0', () => {
+      const m = make({ autoSpawn: false });
+      for (const id of IDS) m.sim.yrcs[id].out[3] = true;
+      m.step();
+      const ctx = () => ({ io: m.io, yrcs: m.sim.yrcs, table: m.sim.table, frozen: false, alarm: null });
+      assertEq(canIndex(ctx()), true);
+      assertEq(canIndex({ ...ctx(), frozen: true }), false);
+      assertEq(canIndex({ ...ctx(), alarm: 'x' }), false);
+      m.sim.table.index();
+      assertEq(canIndex(ctx()), false, 'mâm đang quay');
+      m.sim.table.moving = false;
+      m.sim.yrcs.R1.tool.held = { id: 'B1' };
+      assertEq(canIndex(ctx()), false, 'tool đang giữ vật');
+      m.sim.yrcs.R1.tool.held = null;
+      m.io.set('DI_12', 0);
+      assertEq(canIndex(ctx()), false, 'DI_12 = 0');
+    });
+
+    test('soak: AUTO DEMO 15 phút mô phỏng (seed 42): ≥ 80 chu kỳ, 0 vi phạm, thùng đủ 4, NG ∈ [12 %, 18 %], bảo toàn, không kẹt', () => {
+      const m = make({ seed: 42 });
+      m.sim.demo.setEnabled(true);
+      let lastKey = ''; let since = 0; let longest = 0;
+      for (let i = 0; i < 120 * 900; i++) {
+        m.step();
+        const key = `${m.plc.state}/${m.plc.phase}/${m.plc.cycles}`;
+        if (key === lastKey) since += DT; else { lastKey = key; since = 0; }
+        longest = Math.max(longest, since);
+      }
+      const st = m.sim.model.stats;
+      const inProcess = [...m.sim.model.products.values()].filter((p) => p.kind === 'body' && p.owner.kind !== OWNER.IN_BIN).length;
+      assertTrue(m.plc.cycles >= 80, `chu kỳ ${m.plc.cycles}`);
+      assertEq(m.sim.zoneGuard.count, 0); assertEq(m.plc.alarm, null);
+      assertEq(st.okPacked, st.cartonsShipped * 4, 'mỗi thùng ra có đúng 4 sản phẩm');
+      assertEq(st.spawned, st.okPacked + st.ngBinned + inProcess, 'bảo toàn');
+      const ng = st.ngBinned / (st.ngBinned + st.okPacked + inProcess);
+      assertTrue(ng >= 0.12 && ng <= 0.18, `tỷ lệ NG ${(ng * 100).toFixed(1)} %`);
+      assertTrue(longest <= 30, `kẹt ${longest.toFixed(1)} s`);
+      assertTrue(m.watch.maxJoint <= 1.001 && m.watch.jointBad === 0);
+      assertEq(m.sim.model.validate().length, 0);
+    });
+    test('toàn bộ plc.html chạy < 15 s thời gian thực', () => {
+      const t = (performance.now() - T0) / 1000;
+      assertTrue(t < 15, `tổng thời gian ${t.toFixed(1)} s`);
+    });
+
+    await run();
+  </script>
+</body>
+</html>

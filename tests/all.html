@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Hồi quy toàn bộ · chạy tuần tự mọi trang test</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    table { border-collapse: collapse; min-width: 620px; }
+    td, th { border: 1px solid #2a3744; padding: 4px 10px; text-align: left; }
+    .ok { color: #3ddc84; } .bad { color: #ff4d4f; } .run { color: #ffb020; }
+    iframe { width: 1px; height: 1px; border: 0; position: absolute; left: -9999px; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>Hồi quy toàn bộ — chạy tuần tự mọi trang test (cần Internet lần đầu cho Three.js từ CDN)</h3>
+  <table id="tbl"><tr><th>Bộ test</th><th>Trạng thái</th><th>passed</th><th>failed</th><th>giây</th></tr></table>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    const SUITES = ['coords', 'layout', 'cell', 'kin', 'robots', 'inform', 'plc', 'sweep', 'udp', 'ui'];
+    const TIMEOUT_MS = 240000;
+    const tbl = document.getElementById('tbl');
+    let totalPassed = 0; let totalFailed = 0;
+    const failures = [];
+
+    const runOne = (name) => new Promise((resolve) => {
+      const tr = tbl.insertRow();
+      const cells = [name, 'đang chạy…', '', '', ''].map((t) => { const c = tr.insertCell(); c.textContent = t; return c; });
+      cells[1].className = 'run';
+      const t0 = performance.now();
+      const f = document.createElement('iframe');
+      f.src = `${name}.html`;
+      document.body.appendChild(f);
+      const finish = (res, note) => {
+        clearInterval(timer);
+        const sec = ((performance.now() - t0) / 1000).toFixed(1);
+        cells[4].textContent = sec;
+        if (res) {
+          cells[1].textContent = res.failed === 0 ? 'ĐẠT' : 'LỖI';
+          cells[1].className = res.failed === 0 ? 'ok' : 'bad';
+          cells[2].textContent = res.passed; cells[3].textContent = res.failed;
+          totalPassed += res.passed; totalFailed += res.failed;
+          for (const x of res.failures || []) failures.push(`${name}: ${x.name} → ${x.error}`);
+        } else {
+          cells[1].textContent = note; cells[1].className = 'bad';
+          totalFailed += 1; failures.push(`${name}: ${note}`);
+        }
+        f.remove();
+        resolve();
+      };
+      const timer = setInterval(() => {
+        let r = null;
+        try { r = f.contentWindow && f.contentWindow.__TEST_RESULT__; } catch { /* chưa tải */ }
+        if (r) finish(r);
+        else if (performance.now() - t0 > TIMEOUT_MS) finish(null, 'HẾT GIỜ');
+      }, 250);
+    });
+
+    for (const s of SUITES) await runOne(s);
+    const out = document.getElementById('out');
+    out.className = totalFailed === 0 ? 'ok' : 'bad';
+    out.textContent = `${totalFailed === 0 ? 'TẤT CẢ ĐẠT' : 'CÓ LỖI'} — passed=${totalPassed} failed=${totalFailed}${failures.length ? `\n\n${failures.join('\n')}` : ''}`;
+    window.__TEST_RESULT__ = { passed: totalPassed, failed: totalFailed, failures: failures.map((m) => ({ name: m, error: '' })) };
+  </script>
+</body>
+</html>

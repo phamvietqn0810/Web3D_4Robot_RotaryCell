@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · INFORM parser / interpreter / YRC / chương trình 4 robot</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 8 — bộ thông dịch INFORM · bộ điều khiển YRC · chương trình R1–R4 (headless)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { MM } from '../js/utils/math.js';
+    import { FixedStepper } from '../js/utils/fixedStepper.js';
+    import { parseProgram } from '../js/control/inform/parser.js';
+    import { Interpreter, STATUS } from '../js/control/inform/interpreter.js';
+    import { buildPositions } from '../js/control/inform/positions.js';
+    import { PROGRAMS } from '../js/control/inform/programs/index.js';
+    import { Sim } from '../js/control/sim.js';
+    import { OWNER } from '../js/control/cellModel.js';
+    import { violation } from '../js/kinematics/limits.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+
+    // ════════════════════════ Parser ════════════════════════
+    section('Parser');
+
+    test('≥ 15 dòng hợp lệ → AST đúng, không lỗi', () => {
+      const src = [
+        "'comment", '*TOP', 'NOP', 'MOVJ P001 VJ=50.0', 'MOVJ P002 VJ=0.01', 'MOVJ P003 VJ=100', 'MOVL P010 V=300.0', 'MOVL P011 V=0.5',
+        'DOUT OT#(1) ON', 'DOUT OT#(3) OFF', 'TIMER T=0.50', 'WAIT IN#(1)=ON', 'WAIT IN#(2)=OFF', 'JUMP *TOP', 'JUMP *TOP IF IN#(3)=ON',
+        'JUMP *TOP IF IN#(4)=OFF', 'CALL JOB:SUB', 'END',
+      ];
+      const r = parseProgram(src);
+      assertEq(r.errors.length, 0, JSON.stringify(r.errors));
+      assertEq(r.nodes.length, src.length);
+      assertEq(r.nodes.map((n) => n.op).join(' '),
+        'COMMENT LABEL NOP MOVJ MOVJ MOVJ MOVL MOVL DOUT DOUT TIMER WAIT WAIT JUMP JUMP JUMP CALL END');
+      assertEq(r.labels.get('TOP'), 1);
+      const n = r.nodes;
+      assertEq(n[3].pos, 'P001'); assertEq(n[3].vj, 50); assertEq(n[6].v, 300); assertEq(n[8].n, 1); assertEq(n[8].on, true);
+      assertEq(n[9].on, false); assertEq(n[10].t, 0.5); assertEq(n[11].n, 1); assertEq(n[12].on, false);
+      assertEq(n[14].cond.n, 3); assertEq(n[14].cond.on, true); assertEq(n[15].cond.on, false); assertEq(n[16].job, 'SUB');
+      n.forEach((x, i) => assertEq(x.line, i, 'số dòng'));
+    });
+
+    test('≥ 8 dòng lỗi → báo lỗi ĐÚNG số dòng; không bao giờ ném ngoại lệ', () => {
+      const src = [
+        'NOP',                         // 0 ok
+        'MOVJ VJ=50.0',                // 1 thiếu P###
+        'MOVJ P001 VJ=0.001',          // 2 VJ < 0.01
+        'MOVJ P001 VJ=100.5',          // 3 VJ > 100
+        'DOUT OT#(0) ON',              // 4 OT# sai chỉ số
+        'WAIT IN#(9)=ON',              // 5 IN# sai chỉ số
+        'JUMP *NOPE',                  // 6 nhãn không tồn tại
+        'BLAH BLAH',                   // 7 lệnh lạ
+        'MOVL P1 V=100',               // 8 tên vị trí sai
+        'TIMER T=abc',                 // 9
+        '*DUP', '*DUP',                // 10, 11 nhãn lặp (lỗi ở dòng 11)
+        'JUMP *DUP IF IN#(0)=ON',      // 12 IN# sai trong JUMP
+      ];
+      const r = parseProgram(src);
+      const lines = new Set(r.errors.map((e) => e.line));
+      for (const l of [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12]) assertTrue(lines.has(l), `thiếu lỗi ở dòng ${l}: ${JSON.stringify(r.errors)}`);
+      assertTrue(!lines.has(0) && !lines.has(10), 'dòng hợp lệ không được báo lỗi');
+      assertTrue(r.errors.length >= 8);
+      for (const bad of [null, undefined, 42, [null, 7, {}, undefined, '\u0000', 'MOVJ'.repeat(1000)], {}]) {
+        const x = parseProgram(bad);
+        assertTrue(Array.isArray(x.errors) && Array.isArray(x.nodes));
+      }
+    });
+
+    test('kiểm vị trí tồn tại: P999 không có trong bảng → lỗi đúng dòng', () => {
+      const r = parseProgram(['MOVJ P001 VJ=10', 'MOVJ P999 VJ=10'], { positions: buildPositions('R1') });
+      assertEq(r.errors.length, 1); assertEq(r.errors[0].line, 1);
+    });
+
+    test('4 chương trình R1–R4 parse sạch với bảng P### của chính robot', () => {
+      for (const id of IDS) {
+        const r = parseProgram(PROGRAMS[id], { positions: buildPositions(id) });
+        assertEq(r.errors.length, 0, `${id}: ${JSON.stringify(r.errors)}`);
+      }
+    });
+
+    test('chương trình không có số tọa độ: chỉ P###, VJ, V, T, OT#/IN#, nhãn (quét mã nguồn *.js)', async () => {
+      for (const id of IDS) {
+        const src = await (await fetch(`../js/control/inform/programs/r${id[1]}.js`)).text();
+        const lines = [...src.matchAll(/^\s+'(.*)',$|^\s+"(.*)",$/gm)].map((m) => m[1] ?? m[2]);
+        assertTrue(lines.length > 20, `${id}: đọc được ${lines.length} dòng`);
+        for (const l of lines) {
+          if (l.startsWith("'")) continue;                                  // chú thích
+          const stripped = l.replace(/P\d{3}|VJ=[\d.]+|V=[\d.]+|T=[\d.]+|OT#\(\d\)|IN#\(\d\)|\*[A-Za-z0-9_]+|JOB:\w+/g, '');
+          assertTrue(!/\d/.test(stripped), `${id}: dòng chứa số lạ: "${l}"`);
+        }
+      }
+    });
+
+    test('bảng P### khớp config.js (sai số < 0.01 mm): HOME, trên/tiếp cận/làm việc mọi điểm, 4 góc R3, 4 ô R4', () => {
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        const pos = buildPositions(id);
+        const home = pos.get('P001');
+        assertNear(home.x, cfg.home_mm.x, 1e-6); assertNear(home.y, cfg.home_mm.y, 1e-6); assertNear(home.z, cfg.home_mm.z, 1e-6);
+        C.workPoints(id).forEach((p, i) => {
+          const base = (i + 1) * 10;
+          const w = C.worldToBf(cfg, p.x, C.WORK_Y + p.zBF_mm * MM, p.z);
+          const work = pos.get(`P${String(base + 2).padStart(3, '0')}`);
+          assertNear(work.x, w.x_mm, 0.01, `${id}:${p.id}.x`); assertNear(work.y, w.y_mm, 0.01, `${id}:${p.id}.y`);
+          assertNear(work.z, p.zBF_mm, 0.01, `${id}:${p.id}.z`);
+          const app = pos.get(`P${String(base + 1).padStart(3, '0')}`);
+          assertNear(app.z, C.approachZ_mm(cfg, p.zBF_mm), 0.01);
+        });
+      }
+    });
+
+    // ════════════════════════ Interpreter ════════════════════════
+    section('Interpreter');
+
+    /** Interpreter với host giả: ghi nhận lệnh, chuyển động "tức thì" khi `moveBusy=false`. */
+    function fakeHost() {
+      const h = { ins: [], outs: [], moves: [], busy: false };
+      h.readIn = (n) => !!h.ins[n];
+      h.setOut = (n, on) => h.outs.push([n, on]);
+      h.startMove = (node) => { h.moves.push(node.pos); h.busy = true; return true; };
+      h.moveBusy = () => h.busy;
+      return h;
+    }
+    const mk = (lines, host) => new Interpreter({ MAIN: parseProgram(lines) }, host);
+
+    test('TIMER T=0.50 tiêu tốn 0.500 s mô phỏng ± 1 bước ở simSpeed 0.2 / 1 / 3 (đo bằng thời gian mô phỏng)', () => {
+      for (const speed of [0.2, 1, 3]) {
+        const host = fakeHost();
+        const it = mk(['TIMER T=0.50', 'DOUT OT#(1) ON', 'END'], host);
+        it.start('MAIN');
+        const st = new FixedStepper({ speed });
+        let tDone = null;
+        for (let f = 0; f < 1000 && tDone === null; f++) {
+          st.advance(1 / 60, (dt) => { it.update(dt); if (tDone === null && host.outs.length) tDone = st.simTime + dt; });
+        }
+        assertNear(tDone, 0.5, 2 * DT, `simSpeed ${speed}: ${tDone}`);
+        assertEq(it.status, STATUS.DONE);
+      }
+    });
+
+    test('WAIT IN#(1)=ON: đứng yên tại dòng đó (WAITING) tới khi bật IN#(1); JUMP IF rẽ nhánh đúng cả hai hướng', () => {
+      const host = fakeHost();
+      const it = mk(['NOP', 'WAIT IN#(1)=ON', 'JUMP *B IF IN#(2)=ON', 'DOUT OT#(1) ON', 'END', '*B', 'DOUT OT#(2) ON', 'END'], host);
+      it.start('MAIN');
+      for (let i = 0; i < 100; i++) it.update(DT);
+      assertEq(it.status, STATUS.WAITING); assertEq(it.currentLine, 1); assertEq(host.outs.length, 0);
+      host.ins[1] = true; it.update(DT);
+      assertEq(it.status, STATUS.DONE);
+      assertEq(JSON.stringify(host.outs), '[[1,true]]', 'IN#(2)=OFF: không nhảy');
+      const host2 = fakeHost(); host2.ins[1] = true; host2.ins[2] = true;
+      const it2 = mk(['NOP', 'WAIT IN#(1)=ON', 'JUMP *B IF IN#(2)=ON', 'DOUT OT#(1) ON', 'END', '*B', 'DOUT OT#(2) ON', 'END'], host2);
+      it2.start('MAIN'); it2.update(DT);
+      assertEq(JSON.stringify(host2.outs), '[[2,true]]', 'IN#(2)=ON: nhảy tới *B');
+    });
+
+    test('CALL JOB / END trả về nơi gọi; vòng lặp không chặn bị bắt (ERROR), không treo', () => {
+      const host = fakeHost();
+      const it = new Interpreter({
+        MAIN: parseProgram(['CALL JOB:SUB', 'DOUT OT#(2) ON', 'END']), SUB: parseProgram(['DOUT OT#(1) ON', 'END']),
+      }, host);
+      it.start('MAIN'); it.update(DT);
+      assertEq(JSON.stringify(host.outs), '[[1,true],[2,true]]'); assertEq(it.status, STATUS.DONE);
+      const loop = mk(['*A', 'JUMP *A'], fakeHost());
+      loop.start('MAIN'); loop.update(DT);
+      assertEq(loop.status, STATUS.ERROR);
+    });
+
+    test('hold() dừng ngay, resume() chạy tiếp từ đúng chỗ (TIMER giữ nguyên phần còn lại)', () => {
+      const host = fakeHost();
+      const it = mk(['TIMER T=1.0', 'DOUT OT#(1) ON', 'END'], host);
+      it.start('MAIN');
+      for (let i = 0; i < 60; i++) it.update(DT);
+      it.hold();
+      for (let i = 0; i < 600; i++) it.update(DT);
+      assertEq(it.status, STATUS.HOLD); assertEq(host.outs.length, 0);
+      it.resume();
+      let n = 0;
+      while (it.status !== STATUS.DONE && n < 1000) { it.update(DT); n++; }
+      assertNear(n * DT, 0.5, 3 * DT, 'phần còn lại của TIMER');
+    });
+
+    // ════════════════════════ YRC + chương trình 4 robot ════════════════════════
+    section('YRC: chương trình từng robot chạy độc lập (I/O do test giả lập)');
+
+    function world() {
+      const sim = new Sim({ autoSpawn: false });
+      sim.model.ensureLid();
+      return sim;
+    }
+    /** Cấp IN# cho một YRC (không qua PLC), chạy tới khi OT#(3) = ON. */
+    function runJob(sim, id, ins, { maxSec = 40 } = {}) {
+      const y = sim.yrcs[id];
+      for (const [n, v] of Object.entries(ins)) y.in[n] = v;
+      y.in[1] = true;
+      const rec = { t: 0, outs: [], maxJoint: 0, limitBad: 0 };
+      let prev = y.q.slice();
+      const offs = [];
+      const n = Math.round(maxSec / DT);
+      for (let i = 0; i < n && !y.out[3]; i++) {
+        sim.model.ensureLid();
+        y.step(DT);
+        y.q.forEach((q, k) => { rec.maxJoint = Math.max(rec.maxJoint, Math.abs(q - prev[k]) / (y.lim.maxSpeed[k] * DT)); prev[k] = q; });
+        if (violation(y.q, y.lim) !== -1) rec.limitBad++;
+        rec.t = (i + 1) * DT;
+      }
+      offs.forEach((o) => o());
+      return rec;
+    }
+    const finish = (sim, id) => {           // hạ IN#(1) → OT#(3) phải về OFF
+      const y = sim.yrcs[id];
+      y.in[1] = false;
+      for (let i = 0; i < 10; i++) y.step(DT);
+      return y.out[3];
+    };
+
+    test('R1: IN#(3)=0 → thân OK lên nest S1 (≤ 0.1 mm); IN#(3)=1 → vào thùng phế; job kết thúc ở HOME với OT#(3)=ON', () => {
+      const sim = world();
+      const ok = sim.setup.prepareP1(false); sim.setup.prepareS1();
+      const r1 = runJob(sim, 'R1', { 2: true, 3: false });
+      const y = sim.yrcs.R1;
+      assertTrue(y.out[3], 'OT#(3) ON'); assertTrue(y.isHome(), 'HOME');
+      assertEq(ok.owner.kind, OWNER.IN_NEST); assertEq(ok.owner.nest, sim.table.nestAtStation(0));
+      assertTrue(r1.t >= 3 && r1.t <= 9, `thời gian job ${r1.t.toFixed(2)} s`);
+      assertEq(finish(sim, 'R1'), false, 'OT#(3) về OFF khi IN#(1) về OFF');
+      const ng = sim.setup.prepareP1(true);
+      const r2 = runJob(sim, 'R1', { 2: true, 3: true });
+      assertEq(ng.owner.kind, OWNER.IN_BIN); assertTrue(y.isHome());
+      assertEq(r1.limitBad + r2.limitBad, 0); assertTrue(Math.max(r1.maxJoint, r2.maxJoint) <= 1.001, 'bước khớp');
+      assertTrue(r2.t >= 3 && r2.t <= 9, `thời gian job NG ${r2.t.toFixed(2)} s`);
+    });
+
+    test('R2: nắp lên thân Ô2 (≤ 0.5 mm); R3: 4 góc bằng MOVL + OT#(2) bật/tắt đúng thứ tự, thân được siết', () => {
+      const sim = world();
+      const body2 = sim.setup.prepareS2();
+      const a = runJob(sim, 'R2', { 2: true });
+      assertTrue(!!body2.lidId, 'nắp đã lên thân'); assertTrue(sim.yrcs.R2.isHome());
+      assertTrue(a.t >= 3 && a.t <= 9, `R2 ${a.t.toFixed(2)} s`);
+      assertEq(finish(sim, 'R2'), false);
+      const body3 = sim.setup.prepareS3();
+      const log = []; const y3 = sim.yrcs.R3;
+      const origSet = y3.tool.setOutput.bind(y3.tool);
+      y3.tool.setOutput = (n, on) => { log.push(`OT${n}=${on ? 1 : 0}`); origSet(n, on); };
+      const b = runJob(sim, 'R3', { 2: true });
+      assertEq(log.join(','), 'OT2=1,OT2=0', 'OT#(2) bật rồi tắt');
+      assertTrue(body3.screwed, 'đã siết'); assertTrue(y3.isHome());
+      assertTrue(b.t >= 3 && b.t <= 9, `R3 ${b.t.toFixed(2)} s`);
+      assertEq(a.limitBad + b.limitBad, 0); assertTrue(Math.max(a.maxJoint, b.maxJoint) <= 1.001);
+    });
+
+    test('R4: 4 sản phẩm vào đúng 4 ô theo IN#(3)/IN#(4) (bit0/bit1); mỗi job kết thúc ở HOME', () => {
+      const sim = world();
+      const times = [];
+      for (let k = 0; k < 4; k++) {
+        const body = sim.setup.prepareS4();
+        const rec = runJob(sim, 'R4', { 2: true, 3: (k & 1) === 1, 4: (k & 2) === 2 });
+        assertEq(body.owner.kind, OWNER.IN_CARTON, `k=${k}`); assertEq(body.owner.slot, k, `ô thùng của k=${k}`);
+        assertTrue(sim.yrcs.R4.isHome());
+        assertEq(rec.limitBad, 0); assertTrue(rec.maxJoint <= 1.001);
+        times.push(rec.t);
+        assertEq(finish(sim, 'R4'), false);
+      }
+      assertTrue(sim.outfeed.carton().isFull);
+      assertTrue(times.every((t) => t >= 3 && t <= 12), `thời gian job R4: ${times.map((t) => t.toFixed(1))}`);
+    });
+
+    test('IN#(2)=OFF (trạm trống): job kết thúc trong < 0.1 s mô phỏng với OT#(3)=ON, robot không rời HOME (cả 4 robot)', () => {
+      const sim = world();
+      for (const id of IDS) {
+        const y = sim.yrcs[id];
+        const rec = runJob(sim, id, { 2: false });
+        assertTrue(y.out[3], `${id} OT#(3)`); assertTrue(rec.t < 0.1, `${id}: ${rec.t} s`);
+        assertTrue(y.isHome(), `${id} rời HOME`);
+        assertEq(rec.maxJoint, 0, `${id} khớp phải đứng yên`);
+      }
+    });
+
+    test('hold() giữa chừng một MOVL: khớp đứng yên ≤ 1 bước; resume() đi tiếp liên tục (|Δq| ≤ maxJointStep)', () => {
+      const sim = world(); sim.setup.prepareP1(false); sim.setup.prepareS1();
+      const y = sim.yrcs.R1;
+      y.in[1] = true; y.in[2] = true;
+      let moving = false;
+      for (let i = 0; i < 2000 && !moving; i++) { y.step(DT); moving = !y.isHome() && y.interp.status === STATUS.RUNNING && y.currentLine >= 6; }
+      assertTrue(moving, 'robot phải đang chuyển động');
+      for (let i = 0; i < 10; i++) y.step(DT);
+      y.hold();
+      const q0 = y.q.slice();
+      for (let i = 0; i < 240; i++) y.step(DT);
+      assertEq(JSON.stringify(y.q), JSON.stringify(q0), 'khớp đứng yên khi hold');
+      y.resume();
+      let prev = y.q.slice(); let worst = 0;
+      for (let i = 0; i < 600; i++) {
+        y.step(DT);
+        y.q.forEach((q, k) => { worst = Math.max(worst, Math.abs(q - prev[k]) / (y.lim.maxSpeed[k] * DT)); prev[k] = q; });
+      }
+      assertTrue(worst <= 1.001, `|Δq| = ${worst}`);
+      assertTrue(JSON.stringify(y.q) !== JSON.stringify(q0), 'phải đi tiếp sau resume');
+    });
+
+    test('tốc độ: job R1 ở 1.0× mất 3–9 s thời gian mô phỏng; ở 2.0× số khung thực còn ≈ một nửa (±5 %)', () => {
+      const frames = (speed) => {
+        const sim = world(); sim.setup.prepareP1(false); sim.setup.prepareS1();
+        const y = sim.yrcs.R1; y.in[1] = true; y.in[2] = true;
+        const st = new FixedStepper({ speed });
+        let f = 0;
+        while (!y.out[3] && f < 100000) { st.advance(1 / 60, (dt) => { sim.model.ensureLid(); y.step(dt); }); f++; }
+        return { f, sim: st.simTime };
+      };
+      const a = frames(1.0); const b = frames(2.0);
+      assertTrue(a.sim >= 3 && a.sim <= 9, `1.0×: ${a.sim.toFixed(2)} s`);
+      assertNear(b.f / a.f, 0.5, 0.05 * 0.5 + 0.02, `tỉ lệ khung ${(b.f / a.f).toFixed(3)}`);
+    });
+
+    await run();
+  </script>
+</body>
+</html>

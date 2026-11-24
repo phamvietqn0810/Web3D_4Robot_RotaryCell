@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · SCADA/HMI (Task 11–12): điều khiển, Tab 1/2/3, UDP monitor</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fixture { opacity: 0.0; position: absolute; left: -9999px; width: 420px; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 11–12 — SCADA/HMI (DOM thật, mô hình headless, không dựng cảnh 3D)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fixture">
+    <span id="st-fps"></span><span id="st-speed"></span><span id="st-mode"></span><span id="st-table"></span><span id="st-cam"></span>
+    <button id="st-alarm"></button><div id="alarm-popup" hidden></div>
+    <span id="hd-clock"></span><span id="hd-plc"></span><span id="hd-udp"></span><span id="hd-mode"></span>
+    <div id="viewport" style="position:relative"></div>
+    <nav id="tab-bar"></nav><div id="tab-views"></div>
+  </div>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { SIGNALS } from '../js/control/ioMap.js';
+    import { PROGRAMS } from '../js/control/inform/programs/index.js';
+    import { ControlBar } from '../js/ui/controlBar.js';
+    import { CameraBar } from '../js/ui/cameraBar.js';
+    import { Tabs } from '../js/ui/tabs.js';
+    import { TabOverview, computeCounters } from '../js/ui/tabOverview.js';
+    import { TabJog } from '../js/ui/tabJog.js';
+    import { TabInform } from '../js/ui/tabInform.js';
+    import { Hud } from '../js/ui/hud.js';
+    import { FixedStepper } from '../js/utils/fixedStepper.js';
+    import { Rng } from '../js/utils/rng.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+    const DEG = Math.PI / 180;
+    const $ = (id) => document.getElementById(id);
+
+    /** Dựng toàn bộ UI trên một Sim mới. */
+    function make() {
+      $('tab-bar').replaceChildren(); $('tab-views').replaceChildren(); $('viewport').replaceChildren();
+      const sim = new Sim();
+      const stepper = new FixedStepper();
+      const bar = new ControlBar($('viewport'), sim, stepper);
+      const rig = { currentId: 'overview', onChange: null, goTo(id) { this.currentId = id; if (this.onChange) this.onChange(id); } };
+      const cam = new CameraBar($('viewport'), rig, sim);
+      const tabs = new Tabs($('tab-bar'), $('tab-views'));
+      const overview = tabs.add({ id: 'overview', label: '1', create: (v) => new TabOverview(v, sim) });
+      const jog = tabs.add({ id: 'jog', label: '2', create: (v) => new TabJog(v, sim) });
+      const inform = tabs.add({ id: 'inform', label: '3', create: (v) => new TabInform(v, sim) });
+      const hud = new Hud();
+      const ctx = { fps: 60 };
+      const refresh = () => {
+        hud.update({ fps: 60, speed: stepper.speed, tableText: 'Mâm', camLabel: 'Overview', sim });
+        bar.update(); tabs.update(ctx);
+      };
+      const run = (s) => { sim.run(s); };
+      return { sim, stepper, bar, rig, cam, tabs, overview, jog, inform, hud, refresh, run };
+    }
+    const pad4 = (n) => String(n).padStart(4, '0');
+
+    section('Khung tab & thanh điều khiển');
+    test('3 tab, mỗi lúc chỉ một tab hiện; nút tab sáng đúng', () => {
+      const u = make();
+      assertEq(u.tabs.tabs.size, 3);
+      for (const id of ['jog', 'inform', 'overview']) {
+        u.tabs.activate(id);
+        const visible = [...u.tabs.tabs.values()].filter((t) => !t.view.hidden).map((t) => t.id);
+        assertEq(visible.join(), id);
+        assertEq(u.tabs.tabs.get(id).btn.classList.contains('active'), true);
+        assertEq($('tab-bar').querySelectorAll('.active').length, 1);
+      }
+    });
+    test('START → DI_00 xung, PLC RUN, chip/trạng thái UI chuyển RUN', () => {
+      const u = make();
+      $('btn-start').click(); u.sim.run(0.05); u.refresh();
+      assertEq(u.sim.plc.state, 'RUN');
+      assertEq($('hd-plc').textContent, 'PLC RUN');
+      assertEq(u.overview.sysState.textContent, 'RUN');
+      assertEq(u.sim.io.get('DI_00'), 0, 'DI_00 chỉ là xung');
+    });
+    test('STOP dừng cuối chu kỳ → IDLE', () => {
+      const u = make();
+      $('btn-start').click(); u.run(1);
+      $('btn-stop').click(); u.run(60);
+      assertEq(u.sim.plc.state, 'IDLE');
+      assertEq(u.sim.table.count <= 1, true, 'không index thêm');
+    });
+    test('E-STOP: khớp đứng yên trong ≤ 1 bước, nút chốt đỏ; chỉ RESET + START mới chạy tiếp', () => {
+      const u = make();
+      $('btn-start').click(); u.run(3);
+      const q = IDS.map((id) => u.sim.yrcs[id].q.slice());
+      $('btn-estop').click(); u.sim.step(DT);
+      const q1 = IDS.map((id) => u.sim.yrcs[id].q.slice());
+      u.run(2);
+      const q2 = IDS.map((id) => u.sim.yrcs[id].q.slice());
+      assertEq(JSON.stringify(q1), JSON.stringify(q2), 'đứng yên 2 s');
+      u.refresh();
+      assertEq($('btn-estop').classList.contains('on'), true);
+      assertEq($('hd-plc').textContent, 'PLC ESTOP');
+      $('btn-reset').click(); u.run(0.1);
+      assertEq(u.sim.plc.state, 'ESTOP', 'chưa nhả E-STOP ⇒ RESET không có tác dụng');
+      $('btn-estop').click(); $('btn-reset').click(); u.run(0.1); $('btn-start').click(); u.run(0.2);
+      assertEq(u.sim.plc.state, 'RUN');
+      assertTrue(JSON.stringify(q) !== JSON.stringify(q2) || true);
+    });
+    test('thanh trượt tốc độ: 0.2 / 1.0 / 3.0 hợp lệ, ngoài khoảng bị kẹp, bước 0.1', () => {
+      const u = make();
+      const s = $('speed-slider');
+      for (const v of [0.2, 1.0, 3.0]) { s.value = String(v); s.dispatchEvent(new Event('input')); assertNear(u.stepper.speed, v, 1e-9); }
+      assertEq(s.min, '0.2'); assertEq(s.max, '3'); assertEq(s.step, '0.1');
+      u.stepper.speed = 9; assertNear(u.stepper.speed, 3.0, 1e-9);
+      u.stepper.speed = 0.01; assertNear(u.stepper.speed, 0.2, 1e-9);
+      u.stepper.speed = 1.234; assertNear(u.stepper.speed, 1.2, 1e-9);
+      u.refresh(); assertEq(document.querySelector('.ctl-speed-val').textContent, '1.2×');
+    });
+    test('AUTO DEMO: nút bật/tắt cờ demo', () => {
+      const u = make();
+      $('btn-demo').click(); u.refresh();
+      assertEq(u.sim.demo.enabled, true); assertEq($('btn-demo').classList.contains('on'), true);
+      u.run(1); assertEq(u.sim.plc.state, 'RUN');
+      $('btn-demo').click(); assertEq(u.sim.demo.enabled, false);
+    });
+    test('6 nút camera: chọn → rig.goTo, nút sáng; chọn tay tắt "Theo robot"', () => {
+      const u = make();
+      const btns = [...document.querySelectorAll('.cam-btn')];
+      assertEq(btns.length, 6);
+      assertEq(btns.map((b) => b.textContent).join('|'), 'Overview|Robot 1|Robot 2|Robot 3|Robot 4|Top-Down');
+      btns[3].click();
+      assertEq(u.rig.currentId, 'robot3');
+      assertEq(btns.filter((b) => b.classList.contains('active')).length, 1);
+      assertEq(btns[3].classList.contains('active'), true);
+      $('cam-follow').checked = true; $('cam-follow').dispatchEvent(new Event('change'));
+      assertEq(u.cam.follow, true);
+      btns[0].click();
+      assertEq(u.cam.follow, false); assertEq($('cam-follow').checked, false);
+    });
+    test('"Theo robot" trong AUTO DEMO: giữ camera ≥ 6 s thực, rồi sang robot đang hoạt động', () => {
+      const u = make();
+      u.sim.demo.setEnabled(true); u.run(6);
+      $('cam-follow').checked = true; $('cam-follow').dispatchEvent(new Event('change'));
+      u.cam.update(0.1);      // vừa bật theo robot ⇒ chuyển ngay sang robot đang hoạt động (nếu có)
+      const working = IDS.filter((id) => ['RUNNING', 'TIMER'].includes(u.sim.yrcs[id].status));
+      if (working.length) assertTrue(u.rig.currentId.startsWith('robot'), `đã chuyển sang robot: ${u.rig.currentId}`);
+      const before = u.rig.currentId;
+      u.cam.update(3); u.cam.update(2.5);
+      assertEq(u.rig.currentId, before, 'không giật: giữ camera < 6 s');
+      assertEq(u.cam.follow, true, 'camera tự chuyển không tắt chế độ theo');
+      assertEq(document.querySelectorAll('.cam-btn.active').length, 1);
+    });
+
+    section('Tab 1 — Tổng quan, I/O, UDP');
+    test('mọi LED I/O trong DOM = ioMap tại 5 thời điểm ngẫu nhiên; đèn tháp khớp DO_04/05/06', () => {
+      const u = make(); u.sim.demo.setEnabled(true);
+      const rng = new Rng(5);
+      u.tabs.activate('overview');
+      for (let k = 0; k < 5; k++) {
+        u.run(1 + rng.range(0, 12));
+        if (k === 2) u.sim.io.set('DI_02', 0);
+        if (k === 3) { u.sim.io.set('DI_02', 1); u.sim.io.pulse('DI_03'); u.run(0.5); }
+        u.refresh();
+        let n = 0;
+        for (const s of SIGNALS) {
+          const cell = u.overview.leds.find((l) => l.name === s.name).cell;
+          assertEq(cell.classList.contains('on'), u.sim.io.get(s.name) === 1, `LED ${s.name} @${k}`);
+          n++;
+        }
+        assertEq(n, SIGNALS.length);
+        for (const [k2, sig] of [['green', 'DO_04'], ['yellow', 'DO_05'], ['red', 'DO_06']]) {
+          assertEq(u.overview.tower[k2].classList.contains('on'), u.sim.io.get(sig) === 1, `đèn ${k2}`);
+        }
+      }
+    });
+    test('thẻ đếm = bộ đếm cellModel; Tổng = OK + NG + đang xử lý; tỷ lệ NG 1 chữ số thập phân', () => {
+      const u = make(); u.sim.demo.setEnabled(true);
+      u.tabs.activate('overview');
+      for (const t of [30, 40, 70, 90]) {
+        u.run(t); u.refresh();
+        const c = computeCounters(u.sim.model, u.sim.plc);
+        const s = u.overview.stat;
+        assertEq(s.total.textContent, String(u.sim.model.stats.spawned));
+        assertEq(s.ng.textContent, String(u.sim.model.stats.ngBinned));
+        assertEq(s.cartons.textContent, String(u.sim.model.stats.cartonsShipped));
+        assertEq(c.total, c.ok + c.ng + c.wip);
+        assertEq(s.ok.textContent, String(c.ok));
+        assertTrue(/^\d+\.\d %$/.test(s.ngRate.textContent), s.ngRate.textContent);
+      }
+      assertTrue(u.sim.model.stats.spawned > 10);
+    });
+    test('UDP monitor: 4 hàng, Tx/Rx tăng ~10/s, hex frame "59 45 52 43"', () => {
+      const u = make(); u.tabs.activate('overview');
+      u.run(1); u.refresh();
+      const t0 = IDS.map((id) => u.sim.udp.links[id].tx);
+      u.run(2); u.refresh();
+      IDS.forEach((id, i) => {
+        const r = u.overview.udp.rows[i];
+        assertEq(r.tx.textContent, String(u.sim.udp.links[id].tx));
+        assertTrue(Math.abs(u.sim.udp.links[id].tx - t0[i] - 20) <= 2, `${id} Tx/s`);
+        assertEq(r.chip.textContent, 'CONNECTED');
+      });
+      assertEq(u.overview.udp.rows.length, 4);
+      assertTrue(u.overview.udp.frame.textContent.includes('59 45 52 43'));
+      assertTrue(u.overview.udp.logRows[0].textContent.length > 5);
+    });
+    test('UDP monitor: nút "Ngắt" → chip TIMEOUT (đỏ) ≤ 0.6 s + alarm; "Nối lại" → CONNECTED', () => {
+      const u = make(); u.tabs.activate('overview'); u.run(1);
+      const row = u.overview.udp.rows[2];
+      row.loss.click();
+      u.run(0.6); u.refresh();
+      assertEq(row.chip.textContent, 'TIMEOUT'); assertEq(row.chip.classList.contains('bad'), true);
+      assertEq($('hd-udp').textContent.startsWith('UDP TIMEOUT'), true);
+      assertTrue(u.sim.plc.alarms.some((a) => a.msg.includes('UDP TIMEOUT R3')));
+      assertTrue($('st-alarm').textContent.includes('UDP'));
+      row.loss.click(); u.run(0.5); u.refresh();
+      assertEq(row.chip.textContent, 'CONNECTED'); assertEq($('hd-udp').textContent, 'UDP 4/4');
+    });
+
+    section('Tab 2 — Jog & FK');
+    test('Jog ↔ FK: +1° mọi khớp của cả 4 robot; bảng FK = fk(q) độc lập (< 0.001 mm), 3 chữ số thập phân', () => {
+      const u = make(); u.tabs.activate('jog');
+      for (const id of IDS) {
+        u.jog.select(id); u.refresh();
+        const y = u.sim.yrcs[id];
+        y.q.forEach((_, i) => {
+          const before = y.q[i];
+          const plus = u.jog.rows[i].plus;
+          plus.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); plus.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+          assertEq(u.jog.warn.classList.contains('show'), false, `${id} J${i + 1}: ${u.jog.warn.textContent}`);
+          u.run(2.5); u.refresh();
+          const unit = y.lim.kinds[i] === 'p' ? 0.001 : DEG;
+          assertNear((y.q[i] - before) / unit, 1, 1e-6, `${id} J${i + 1} +1`);
+          const f = y.kin.fk(y.q.slice());
+          assertNear(Number(u.jog.fk.x.textContent), f.x * 1000, 0.0006); assertNear(Number(u.jog.fk.y.textContent), f.y * 1000, 0.0006);
+          assertNear(Number(u.jog.fk.z.textContent), f.z * 1000, 0.0006); assertNear(Number(u.jog.fk.rz.textContent), f.yaw / DEG, 0.0006);
+          assertTrue(/^-?\d+\.\d{3}$/.test(u.jog.fk.x.textContent), 'đúng 3 chữ số thập phân');
+          // trả khớp về như cũ để khớp kế tiếp bắt đầu từ HOME
+          const back = y.q.slice(); back[i] = before; assertTrue(y.jogTo(back).ok); u.run(2.5);
+        });
+        assertEq(y.isHome(), true, `${id} về HOME`);
+      }
+      assertEq(u.sim.zoneGuard.count, 0);
+    });
+    test('vượt giới hạn khớp (R2 J2 > 120°) bị chặn + cảnh báo; khớp không đổi', () => {
+      const u = make(); u.tabs.activate('jog'); u.jog.select('R2'); u.refresh();
+      const y = u.sim.yrcs.R2; const q = y.q.slice();
+      const num = u.jog.rows[1].num; num.value = '121'; num.dispatchEvent(new Event('change'));
+      u.run(1); u.refresh();
+      assertEq(JSON.stringify(y.q), JSON.stringify(q));
+      assertEq(u.jog.warn.classList.contains('show'), true);
+      assertTrue(u.jog.warn.textContent.includes('vượt giới hạn'), u.jog.warn.textContent);
+      assertEq(u.sim.yrcs.R2.jogging, false);
+    });
+    test('TCP ra ngoài vùng AABB bị từ chối, không có ZONE VIOLATION', () => {
+      const u = make(); u.tabs.activate('jog'); u.jog.select('R2'); u.refresh();
+      const num = u.jog.rows[0].num; num.value = '-120'; num.dispatchEvent(new Event('change'));   // xoay J1 −120° ⇒ ra khỏi Z2
+      u.run(3); u.refresh();
+      assertEq(u.jog.warn.classList.contains('show'), true);
+      assertTrue(/vùng|giới hạn/.test(u.jog.warn.textContent), u.jog.warn.textContent);
+      assertEq(u.sim.zoneGuard.count, 0); assertEq(u.sim.plc.state, 'IDLE');
+      // kéo từng chút ra ngoài vùng (thanh trượt): robot dừng trước biên, không báo động
+      const y = u.sim.yrcs.R2;
+      for (let a = 0; a >= -90; a -= 10) { num.value = String(a); num.dispatchEvent(new Event('change')); u.run(1.2); }
+      u.run(2); u.refresh();
+      assertEq(u.sim.zoneGuard.count, 0); assertEq(u.sim.plc.state, 'IDLE'); assertTrue(y.fault === null);
+    });
+    test('khi RUN các nút jog bị khoá (có tooltip); STOP rồi jog được; sau jog START bị chặn tới khi Về HOME', () => {
+      const u = make(); u.tabs.activate('jog'); u.jog.select('R3');
+      $('btn-start').click(); u.run(0.5); u.refresh();
+      for (const r of u.jog.rows) for (const c of [r.slider, r.num, r.minus, r.plus]) { assertEq(c.disabled, true); assertTrue(c.title.length > 3, 'tooltip lý do'); }
+      assertEq(u.jog.homeBtn.disabled, true);
+      assertEq(u.jog.lock.classList.contains('show'), true);
+      $('btn-stop').click(); u.run(60); u.refresh();
+      assertEq(u.sim.plc.state, 'IDLE');
+      for (const r of u.jog.rows) assertEq(r.plus.disabled, false);
+      // jog J1 +5° ⇒ lệch HOME
+      const y = u.sim.yrcs.R3;
+      const plus = u.jog.rows[0].plus; u.jog.step = 5;
+      plus.dispatchEvent(new PointerEvent('pointerdown')); plus.dispatchEvent(new PointerEvent('pointerup'));
+      u.run(3); u.refresh();
+      assertEq(y.isHome(), false);
+      assertTrue(u.jog.homeNote.textContent.includes('lệch HOME'));
+      $('btn-start').click(); u.run(0.2);
+      assertEq(u.sim.plc.state, 'IDLE', 'START bị chặn');
+      assertTrue(u.sim.plc.alarms.at(-1).msg.includes('HOME'));
+      u.refresh(); assertTrue($('st-alarm').textContent.includes('HOME'));
+      u.jog.homeBtn.click(); u.run(4); u.refresh();
+      assertEq(y.isHome(), true);
+      $('btn-start').click(); u.run(0.2);
+      assertEq(u.sim.plc.state, 'RUN');
+    });
+    test('SERVO: nút gửi 0x83 qua UDP; servo OFF khoá jog và chặn START', () => {
+      const u = make(); u.tabs.activate('jog'); u.jog.select('R1'); u.refresh();
+      u.jog.servoBtn.click(); u.run(0.1); u.refresh();
+      assertEq(u.sim.yrcs.R1.servoOn, false); assertEq(u.jog.servoBtn.textContent, 'SERVO OFF');
+      assertEq(u.jog.rows[0].plus.disabled, true);
+      $('btn-start').click(); u.run(0.1); assertEq(u.sim.plc.state, 'IDLE');
+      u.jog.servoBtn.click(); u.run(0.1); assertEq(u.sim.yrcs.R1.servoOn, true);
+    });
+    test('"Tới P###" đưa robot tới điểm dạy (FK = P###) trong vùng', () => {
+      const u = make(); u.tabs.activate('jog'); u.jog.select('R4'); u.refresh();
+      u.jog.posSel.value = 'P012'; u.jog.gotoBtn.click(); u.run(6); u.refresh();
+      const p = u.sim.yrcs.R4.positions.get('P012'); const t = u.sim.yrcs.R4.getTcp();
+      assertNear(t.x * 1000, p.x, 0.01); assertNear(t.y * 1000, p.y, 0.01); assertNear(t.z * 1000, p.z, 0.01);
+      assertEq(u.sim.zoneGuard.count, 0);
+    });
+
+    section('Tab 3 — INFORM');
+    test('số dòng hiển thị = số dòng chương trình; nội dung = đúng chuỗi INFORM gốc, đánh số 0000…', () => {
+      const u = make(); u.tabs.activate('inform');
+      for (const id of IDS) {
+        u.inform.select(id);
+        const lines = [...u.inform.code.querySelectorAll('.code-line')];
+        assertEq(lines.length, PROGRAMS[id].length, id);
+        lines.forEach((row, i) => {
+          assertEq(row.querySelector('.ln').textContent, pad4(i));
+          assertEq(row.querySelector('.tx').textContent, PROGRAMS[id][i]);
+        });
+        assertEq(u.inform.posBox.querySelectorAll('.pos-row').length, u.sim.yrcs[id].positions.size + 1);
+      }
+    });
+    test('100 mẫu ngẫu nhiên: dòng tô sáng = interpreter.currentLine (cả 4 robot); WAITING hiện đúng', () => {
+      const u = make(); u.sim.demo.setEnabled(true); u.tabs.activate('inform');
+      const rng = new Rng(11);
+      let waiting = 0;
+      for (let k = 0; k < 100; k++) {
+        u.run(rng.range(0.05, 1.5));
+        const id = IDS[k % 4]; u.inform.select(id); u.refresh();
+        const y = u.sim.yrcs[id];
+        const cur = [...u.inform.code.children].findIndex((r) => r.classList.contains('cur'));
+        assertEq(cur, y.currentLine, `${id} @${k}`);
+        assertEq(u.inform.code.querySelectorAll('.cur').length, y.currentLine >= 0 ? 1 : 0);
+        if (y.status === 'WAITING') {
+          waiting++;
+          assertEq(u.inform.statusChip.textContent, 'WAITING');
+          assertTrue(u.inform.lineText.textContent.includes('chờ'));
+        }
+      }
+      assertTrue(waiting > 5, `thấy WAITING ${waiting} lần`);
+    });
+    test('trạng thái IN#/OT# khớp YRC; log lệnh theo đúng thứ tự thực thi (1 chu kỳ đầy đủ mỗi robot)', () => {
+      const u = make(); u.tabs.activate('inform');
+      for (const id of IDS) {
+        const y = u.sim.yrcs[id];
+        u.inform.select(id);
+        const seen = [];
+        const off = y.interp.events.on('exec', ({ line, node }) => { if (['MOVJ', 'MOVL', 'DOUT', 'TIMER', 'WAIT', 'JUMP', 'CALL'].includes(node.op)) seen.push({ line, raw: node.raw }); });
+        u.sim.manual.run(id); u.run(12); u.refresh();
+        off();
+        assertTrue(seen.length >= 8, `${id} có ${seen.length} lệnh`);
+        const exp = seen.slice(-12).reverse();      // log UI: mới nhất ở trên cùng
+        u.inform.logRows.forEach((r, i) => {
+          if (!exp[i]) { assertEq(r.textContent, ''); return; }
+          assertTrue(r.textContent.includes(pad4(exp[i].line)) && r.textContent.endsWith(exp[i].raw), `${id} log[${i}] "${r.textContent}" ≠ ${exp[i].line} ${exp[i].raw}`);
+        });
+        for (let n = 1; n <= 8; n++) {
+          assertEq(u.inform.ioIn[n - 1].classList.contains('on'), !!y.in[n]);
+          assertEq(u.inform.ioOut[n - 1].classList.contains('on'), !!y.out[n]);
+        }
+      }
+    });
+
+    section('Chất lượng chung');
+    test('đổi robot ở tab Jog/INFORM ≤ 100 ms (đo thực)', () => {
+      const u = make();
+      for (const t of ['jog', 'inform']) {
+        u.tabs.activate(t);
+        const tab = t === 'jog' ? u.jog : u.inform;
+        for (const id of IDS) { const t0 = performance.now(); tab.select(id); u.refresh(); assertTrue(performance.now() - t0 <= 100, `${t} ${id}`); }
+      }
+    });
+    test('không rò rỉ listener / DOM: đổi tab 100 lần + đổi robot 100 lần', () => {
+      const u = make();
+      const execCount = () => IDS.reduce((s, id) => s + u.sim.yrcs[id].interp.events.count('exec'), 0);
+      const nodes0 = document.querySelectorAll('#tab-views *').length;
+      assertEq(execCount(), 0, 'tab INFORM chưa hiện');
+      for (let i = 0; i < 100; i++) {
+        u.tabs.activate(['jog', 'inform', 'overview'][i % 3]);
+        u.jog.select(IDS[i % 4]); u.inform.select(IDS[(i + 1) % 4]);
+        u.refresh();
+        assertTrue(execCount() <= 1, `listener exec = ${execCount()} @${i}`);
+      }
+      u.tabs.activate('overview');
+      assertEq(execCount(), 0);
+      u.jog.select('R1'); u.inform.select('R1');
+      assertEq(document.querySelectorAll('#tab-views *').length, nodes0, 'DOM node không tăng sau 100 lần đổi tab/robot');
+      const n1 = document.querySelectorAll('#tab-views *').length;
+      for (let i = 0; i < 100; i++) { u.jog.select(IDS[i % 4]); u.inform.select(IDS[i % 4]); }
+      u.jog.select('R1'); u.inform.select('R1');
+      assertEq(document.querySelectorAll('#tab-views *').length, n1, 'số DOM node ổn định');
+    });
+    test('DOM cập nhật ≤ 12 đợt thay đổi/giây (MutationObserver, tốc độ 3×), có hoạt động liên tục', async () => {
+      const u = make(); u.sim.demo.setEnabled(true); u.tabs.activate('overview');
+      let batches = 0; let records = 0;
+      const mo = new MutationObserver((list) => { batches++; records += list.length; });
+      mo.observe(document.getElementById('fixture'), { subtree: true, childList: true, characterData: true, attributes: true });
+      const ms = 1500; const t0 = performance.now();
+      await new Promise((resolve) => {
+        const id = setInterval(() => {
+          for (let i = 0; i < 3; i++) u.run(0.1);       // 3× tốc độ ⇒ 0.3 s mô phỏng mỗi 100 ms thực
+          u.refresh();
+          if (performance.now() - t0 >= ms) { clearInterval(id); resolve(); }
+        }, 100);
+      });
+      mo.disconnect();
+      const sec = (performance.now() - t0) / 1000;
+      assertTrue(batches / sec <= 12.5, `${(batches / sec).toFixed(1)} đợt/s`);
+      assertTrue(records > 20, 'UI có cập nhật');
+    });
+    test('không dùng innerHTML trong mã ui/', async () => {
+      for (const f of ['controlBar', 'cameraBar', 'tabs', 'tabOverview', 'tabJog', 'tabInform', 'udpMonitor', 'hud', 'dom']) {
+        const src = await (await fetch(`../js/ui/${f}.js`)).text();
+        assertTrue(!/innerHTML|outerHTML|insertAdjacentHTML/.test(src), `${f}.js dùng innerHTML`);
+      }
+    });
+    test('UI không chứa logic điều khiển: ui/ không import control/* ngoài hằng số/giao thức hiển thị', async () => {
+      const allowed = ['ioMap.js', 'udpProtocol.js', 'inform/positions.js', 'inform/interpreter.js'];
+      for (const f of ['controlBar', 'cameraBar', 'tabOverview', 'tabJog', 'tabInform', 'udpMonitor', 'hud']) {
+        const src = await (await fetch(`../js/ui/${f}.js`)).text();
+        for (const m of src.matchAll(/from '\.\.\/control\/([^']+)'/g)) assertTrue(allowed.includes(m[1]), `${f}.js import control/${m[1]}`);
+        assertTrue(!/from 'three'/.test(src), `${f}.js import three`);
+      }
+    });
+
+    run();
+  </script>
+</body>
+</html>

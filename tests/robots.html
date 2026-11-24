@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · robot R1–R4 (mesh ↔ FK, tool, gắp/thả qua job INFORM)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 5–6 — robot SCARA R1 · MotoMINI R2/R3 · 6-DOF R4 (mesh, đầu công tác, gắp/thả bằng job INFORM)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { MM } from '../js/utils/math.js';
+    import { violation } from '../js/kinematics/limits.js';
+    import { OWNER } from '../js/control/cellModel.js';
+    import { Sim } from '../js/control/sim.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { RotaryTable } from '../js/scene/rotaryTable.js';
+    import { Fixtures } from '../js/scene/fixtures.js';
+    import { ProductViews } from '../js/scene/products.js';
+    import { RobotCell } from '../js/robots/robotCell.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+
+    function build() {
+      const scene = new THREE.Scene();
+      const sim = new Sim({ autoSpawn: false });
+      const floorDeck = new FloorDeck();
+      const table = new RotaryTable({ model: sim.table });
+      const fixtures = new Fixtures();
+      scene.add(floorDeck.group, table.group, fixtures.group);
+      const anchors = {};
+      const products = new ProductViews(sim.model, scene, { bin: fixtures.bin, table, anchors });
+      const cell = new RobotCell({ floorDeck, yrcs: sim.yrcs, anchors });
+      sim.model.ensureLid();
+      products.sync();
+      scene.updateMatrixWorld(true);
+      return { scene, sim, floorDeck, table, fixtures, products, cell, model: sim.model };
+    }
+
+    const worldOf = (id, pid, zmm) => {
+      const p = C.workPoints(id).find((x) => x.id === pid);
+      return { x: p.x, y: C.WORK_Y + zmm * MM, z: p.z };
+    };
+    const poseAt = (id, pid, zmm) => {
+      const cfg = C.ROBOTS[id];
+      const w = worldOf(id, pid, zmm);
+      const b = C.worldToBf(cfg, w.x, w.y, w.z);
+      return { x: b.x_mm * MM, y: b.y_mm * MM, z: zmm * MM, yaw: C.alignedYaw(cfg) };
+    };
+    /** Đặt khớp của YRC tới điểm làm việc bằng IK rồi đồng bộ mesh. Trả về robot mesh. */
+    function moveTo(w, id, pid, zmm) {
+      const y = w.sim.yrcs[id];
+      const res = y.kin.ik(poseAt(id, pid, zmm));
+      assertTrue(res.ok, `IK ${id}:${pid} z=${zmm}: ${res.error}`);
+      for (let i = 0; i < y.q.length; i++) y.q[i] = res.q[i];
+      w.cell.sync(0);
+      return w.cell.robots[id];
+    }
+    const tcpOf = (r) => r.getTcpWorld(new THREE.Vector3());
+    const inZone = (id, v) => {
+      const z = C.zoneOf(id);
+      return v.x >= z.xMin - 1e-9 && v.x <= z.xMax + 1e-9 && v.z >= z.zMin - 1e-9 && v.z <= z.zMax + 1e-9
+        && v.y >= z.yMin - 1e-9 && v.y <= z.yMax + 1e-9;
+    };
+
+    /** Giám sát từng bước: vùng AABB, khớp, bước khớp, độ nhảy của vật giữ, hộp bao. */
+    class Monitor {
+      constructor(w, id) {
+        this.w = w; this.id = id;
+        this.y = w.sim.yrcs[id];
+        this.r = w.cell.robots[id];
+        this.prevQ = this.y.q.slice();
+        this.prevRel = null; this.prevHeld = null;
+        this.zoneBad = 0; this.limitBad = 0; this.maxJoint = 0; this.maxHeldJump = 0; this.maxBoxY = -Infinity;
+        this.n = 0;
+        this.v = new THREE.Vector3(); this.pv = new THREE.Vector3(); this.box = new THREE.Box3();
+      }
+      sample() {
+        const { y, w } = this;
+        this.r.getTcpWorld(this.v);
+        if (!inZone(this.id, this.v)) this.zoneBad++;
+        if (violation(y.q, y.lim) !== -1) this.limitBad++;
+        y.q.forEach((q, i) => {
+          this.maxJoint = Math.max(this.maxJoint, Math.abs(q - this.prevQ[i]) / (y.lim.maxSpeed[i] * DT));
+          this.prevQ[i] = q;
+        });
+        const held = y.tool.held;
+        if (held) {
+          w.products.views.get(held.id).getWorldPosition(this.pv);
+          const rel = this.pv.clone().sub(this.v);
+          if (this.prevHeld === held.id && this.prevRel) this.maxHeldJump = Math.max(this.maxHeldJump, rel.distanceTo(this.prevRel));
+          this.prevRel = rel; this.prevHeld = held.id;
+        } else { this.prevRel = null; this.prevHeld = null; }
+        if (this.n % 6 === 0) {
+          this.box.setFromObject(this.r.rig);
+          this.maxBoxY = Math.max(this.maxBoxY, this.box.max.y);
+        }
+        this.n++;
+      }
+    }
+
+    /** Một bước: Sim → đồng bộ view. Trả về danh sách sự kiện "released" mới (vị trí tính SAU khi view đồng bộ). */
+    function stepAll(w, mons, releases) {
+      w.sim.step(DT);
+      w.cell.sync(DT);
+      w.products.sync();
+      for (const m of mons) m.sample();
+      if (releases.pending.length) {
+        w.scene.updateMatrixWorld(true);
+        for (const ev of releases.pending.splice(0)) {
+          const v = w.products.views.get(ev.id);
+          const p = w.model.products.get(ev.id);
+          releases.done.push({ ...ev, owner: p ? { ...p.owner } : null, product: p, view: v, pos: v ? v.getWorldPosition(new THREE.Vector3()) : null, parent: v ? v.parent : null });
+        }
+      }
+    }
+
+    /** Chạy job tay của các robot `ids` tới khi xong. */
+    function runJobs(w, ids, { maxSec = 90, perStep } = {}) {
+      const releases = { pending: [], done: [] };
+      const mons = ids.map((id) => new Monitor(w, id));
+      const offs = ids.map((id) => w.sim.yrcs[id].tool.events.on('released', (ev) => releases.pending.push({ ...ev, robot: id })));
+      const ok = ids.map((id) => w.sim.manual.run(id));
+      assertTrue(ok.every(Boolean), `không khởi động được job: ${ok}`);
+      let n = 0;
+      while (w.sim.manual.busy && n < maxSec / DT) {
+        stepAll(w, mons, releases);
+        if (perStep) perStep(mons);
+        n++;
+      }
+      offs.forEach((off) => off());
+      assertTrue(!w.sim.manual.busy, 'job chưa kết thúc');
+      assertEq(w.sim.plc.alarm, null, 'báo động');
+      return { time: n * DT, mons, releases: releases.done };
+    }
+
+    function assertMon(mon, label) {
+      assertEq(mon.zoneBad, 0, `${label}: số bước TCP ngoài vùng AABB`);
+      assertEq(mon.limitBad, 0, `${label}: số bước khớp vượt giới hạn`);
+      assertTrue(mon.maxJoint <= 1.001, `${label}: |Δq| lớn nhất = ${mon.maxJoint.toFixed(3)} × maxJointStep`);
+      assertTrue(mon.maxHeldJump <= 0.001, `${label}: vật giữ nhảy ${(mon.maxHeldJump * 1000).toFixed(3)} mm giữa 2 bước`);
+    }
+
+    // ════════════════════════ Mesh ↔ FK ════════════════════════
+    section('Mesh ↔ FK (50 bộ khớp ngẫu nhiên / robot, sai số ≤ 0.1 mm)');
+
+    for (const id of IDS) {
+      test(`${id}: vị trí TCP thế giới của mesh = rToT(base + Rz(φ)·fk(q))`, () => {
+        const w = build();
+        const r = w.cell.robots[id];
+        const cfg = C.ROBOTS[id];
+        const rng = new Rng(7 + id.charCodeAt(1));
+        let worst = 0;
+        for (let n = 0; n < 50; n++) {
+          const q = r.lim.min.map((lo, i) => rng.range(lo, r.lim.max[i]));
+          r.setJoints(q);
+          const f = r.kin.fk(q);
+          const exp = C.bfToWorld(cfg, f.x / MM, f.y / MM, f.z / MM);
+          const got = tcpOf(r);
+          worst = Math.max(worst, Math.hypot(got.x - exp.x, got.y - exp.y, got.z - exp.z));
+        }
+        assertTrue(worst <= 1e-4, `sai số lớn nhất ${(worst * 1000).toFixed(4)} mm`);
+      });
+    }
+
+    test('YRC.getTcpWorld (giải tích) = TCP thế giới của mesh, mọi robot (≤ 0.1 mm)', () => {
+      const w = build();
+      const rng = new Rng(11);
+      const v = { x: 0, y: 0, z: 0 };
+      for (const id of IDS) {
+        const y = w.sim.yrcs[id];
+        for (let n = 0; n < 20; n++) {
+          for (let i = 0; i < y.q.length; i++) y.q[i] = rng.range(y.lim.min[i], y.lim.max[i]);
+          w.cell.sync(0);
+          y.getTcpWorld(v);
+          const m = tcpOf(w.cell.robots[id]);
+          assertTrue(Math.hypot(v.x - m.x, v.y - m.y, v.z - m.z) <= 1e-4, `${id}: lệch ${(Math.hypot(v.x - m.x, v.y - m.y, v.z - m.z) * 1000).toFixed(4)} mm`);
+        }
+      }
+    });
+
+    test('đế robot đúng §4.4 (vị trí, yaw)', () => {
+      const w = build();
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        const p = w.cell.robots[id].base.getWorldPosition(new THREE.Vector3());
+        assertNear(p.x, cfg.base.x, 1e-9); assertNear(p.y, C.WORK_Y, 1e-9); assertNear(p.z, cfg.base.z, 1e-9);
+        assertNear(w.cell.robots[id].base.rotation.y, cfg.yawDeg * Math.PI / 180, 1e-12, `yaw ${id}`);
+      }
+    });
+
+    section('TCP tại điểm làm việc & tool hướng xuống');
+
+    test('R1: S1 = (−0.300, 0.830, 0) · P1 = (−1.000, 0.830, 0) · Bin y = 0.920 (± 0.5 mm)', () => {
+      const w = build();
+      let v = tcpOf(moveTo(w, 'R1', 'S1', C.TCP_Z_MM.R1_PLACE));
+      assertNear(v.x, -0.300, 5e-4); assertNear(v.y, 0.830, 5e-4); assertNear(v.z, 0, 5e-4);
+      v = tcpOf(moveTo(w, 'R1', 'P1', C.TCP_Z_MM.R1_PICK));
+      assertNear(v.x, -1.000, 5e-4); assertNear(v.y, 0.830, 5e-4); assertNear(v.z, 0, 5e-4);
+      v = tcpOf(moveTo(w, 'R1', 'BIN', C.TCP_Z_MM.BIN_DROP));
+      assertNear(v.x, C.FIXTURES.bin.x, 5e-4); assertNear(v.y, 0.920, 5e-4); assertNear(v.z, C.FIXTURES.bin.z, 5e-4);
+    });
+
+    test('R2: S2 = (0, 0.833, −0.300) · LP = (0.360, 0.803, −0.700) · R3: S3 = (0.300, 0.846, 0)', () => {
+      const w = build();
+      let v = tcpOf(moveTo(w, 'R2', 'S2', C.TCP_Z_MM.LID_PLACE));
+      assertNear(v.x, 0, 5e-4); assertNear(v.y, 0.833, 5e-4); assertNear(v.z, -0.300, 5e-4);
+      v = tcpOf(moveTo(w, 'R2', 'LP', C.TCP_Z_MM.LID_PICK));
+      assertNear(v.x, 0.360, 5e-4); assertNear(v.y, 0.803, 5e-4); assertNear(v.z, -0.700, 5e-4);
+      v = tcpOf(moveTo(w, 'R3', 'S3', C.TCP_Z_MM.LASER));
+      assertNear(v.x, 0.300, 5e-4); assertNear(v.y, 0.846, 5e-4); assertNear(v.z, 0, 5e-4);
+    });
+
+    test('R4: S4 = (0, 0.836, 0.300) · 4 ô thùng (0.365/0.435, 0.840, 1.065/1.135)', () => {
+      const w = build();
+      let v = tcpOf(moveTo(w, 'R4', 'S4', C.TCP_Z_MM.R4_PICK));
+      assertNear(v.x, 0, 5e-4); assertNear(v.y, 0.836, 5e-4); assertNear(v.z, 0.300, 5e-4);
+      [[0.365, 1.065], [0.435, 1.065], [0.365, 1.135], [0.435, 1.135]].forEach(([x, z], k) => {
+        v = tcpOf(moveTo(w, 'R4', `K${k}`, C.TCP_Z_MM.R4_PLACE));
+        assertNear(v.x, x, 5e-4, `K${k}.x`); assertNear(v.y, 0.840, 5e-4); assertNear(v.z, z, 5e-4, `K${k}.z`);
+      });
+    });
+
+    test('HOME: TCP đúng toạ độ BF, cách tâm mâm ≥ 0.50 m, nằm trong vùng của robot', () => {
+      const w = build();
+      for (const id of IDS) {
+        const r = w.cell.robots[id];
+        const f = r.tcpBF();
+        const h = C.ROBOTS[id].home_mm;
+        assertNear(f.x / MM, h.x, 1e-3); assertNear(f.y / MM, h.y, 1e-3); assertNear(f.z / MM, h.z, 1e-3);
+        const v = tcpOf(r);
+        assertTrue(Math.hypot(v.x, v.z) >= 0.5 - 1e-9, `${id} cách tâm mâm ${Math.hypot(v.x, v.z)}`);
+        assertTrue(inZone(id, v), `${id} HOME ngoài vùng`);
+        assertTrue(w.sim.yrcs[id].isHome(), `${id} isHome`);
+      }
+    });
+
+    test('trục tool thế giới = (0, −1, 0), khung vật hướng lên và thẳng hàng trục thế giới (mọi điểm làm việc)', () => {
+      const w = build();
+      const up = new THREE.Vector3(); const ax = new THREE.Vector3(); const q = new THREE.Quaternion();
+      let n = 0;
+      for (const id of IDS) {
+        for (const p of C.workPoints(id)) {
+          for (const z of [p.zBF_mm, C.approachZ_mm(C.ROBOTS[id], p.zBF_mm), C.travelZ_mm(C.ROBOTS[id], p.zBF_mm)]) {
+            const r = moveTo(w, id, p.id, z);
+            r.tcpObject.getWorldQuaternion(q);
+            const tool = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
+            assertNear(tool.x, 0, 1e-6); assertNear(tool.y, -1, 1e-6); assertNear(tool.z, 0, 1e-6);
+            r.anchor.getWorldQuaternion(q);
+            up.set(0, 1, 0).applyQuaternion(q);
+            ax.set(1, 0, 0).applyQuaternion(q);
+            assertNear(up.y, 1, 1e-6, `${id}:${p.id} vật không hướng lên`);
+            // R3 không gắp vật nên lật 180° (alignedYaw): trục X vật = −X thế giới
+            assertNear(ax.x, id === 'R3' ? -1 : 1, 1e-6, `${id}:${p.id} vật xoay lệch (X vật = ${ax.x.toFixed(3)}, ${ax.z.toFixed(3)})`);
+            n++;
+          }
+        }
+      }
+      assertEq(n, 16 * 3);
+    });
+
+    test('hộp bao SCARA ở mọi tư thế làm việc: max Y ≤ 1.10 < ống kính camera 1.25', () => {
+      const w = build();
+      const box = new THREE.Box3();
+      let maxY = 0;
+      for (const p of C.workPoints('R1')) {
+        for (const z of [p.zBF_mm, C.approachZ_mm(C.ROBOTS.R1, p.zBF_mm), C.travelZ_mm(C.ROBOTS.R1, p.zBF_mm)]) {
+          moveTo(w, 'R1', p.id, z);
+          box.setFromObject(w.cell.robots.R1.rig);
+          maxY = Math.max(maxY, box.max.y);
+        }
+      }
+      assertTrue(maxY <= 1.10, `max Y = ${maxY.toFixed(4)}`);
+      assertTrue(maxY < C.INFEED.camera.lensY);
+    });
+
+    test('số tam giác mỗi robot (mesh + tool) < 25 k', () => {
+      const w = build();
+      for (const id of IDS) {
+        let tri = 0;
+        w.cell.robots[id].rig.traverse((o) => {
+          if (!o.geometry) return;
+          tri += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count) / 3;
+        });
+        assertTrue(tri < 25000, `${id}: ${tri} tam giác`);
+      }
+    });
+
+    // ════════════════════════ Đầu công tác (ToolModel + view) ════════════════════════
+    section('Đầu công tác: giữ vật chỉ khi OT#(1) bật; drop ngoài receptacle bị báo lỗi');
+
+    test('R1: OT#(1) tắt → không hút; bật → hút (≤ 2 mm), vật là con của anchor; tắt trên nest → snap vào nest', () => {
+      const w = build();
+      const body = w.sim.setup.prepareP1(false);
+      w.sim.setup.prepareS1();
+      w.products.sync();
+      moveTo(w, 'R1', 'P1', C.TCP_Z_MM.R1_PICK);
+      const tool = w.sim.yrcs.R1.tool;
+      for (let i = 0; i < 60; i++) tool.update(DT);
+      assertEq(tool.held, null, 'không được hút khi OT#(1) tắt');
+      assertEq(body.owner.kind, OWNER.ON_BELT);
+      tool.setOutput(1, true);
+      tool.update(DT);
+      assertTrue(!!tool.held && tool.held.id === body.id, 'phải hút được');
+      assertEq(w.model.toolHolding('R1'), body.id);
+      w.products.sync();
+      const view = w.products.views.get(body.id);
+      assertEq(view.parent, w.cell.robots.R1.anchor, 'vật gắn vào anchor của robot');
+      moveTo(w, 'R1', 'S1', C.TCP_Z_MM.R1_PLACE);
+      w.products.sync();
+      const pos = view.getWorldPosition(new THREE.Vector3());
+      assertTrue(Math.abs(pos.x - (-0.3)) < 1e-4 && Math.abs(pos.z) < 1e-4, 'vật đi theo tool tới S1 (≤ 0.1 mm)');
+      assertNear(pos.y, 0.80, 1e-4, 'đáy vật trên sàn nest khi giữ ở Z_BF = 30');
+      tool.setOutput(1, false);
+      w.products.sync();
+      assertEq(tool.held, null);
+      assertEq(body.owner.kind, OWNER.IN_NEST);
+      assertEq(body.owner.nest, w.table.nestAtStation(0));
+      assertTrue(tool.lastSnap <= 1e-3, `snap ${tool.lastSnap}`);
+      const v = view.getWorldPosition(new THREE.Vector3());
+      assertTrue(v.distanceTo(w.table.nestWorldPos(body.owner.nest)) <= 1e-4, 'tâm vật = tâm nest ≤ 0.1 mm');
+      assertEq(view.parent, w.table.nests[body.owner.nest], 'vật là con của nest');
+    });
+
+    test('thả ngoài mọi receptacle → dropFault, vật bị loại khỏi model (không lơ lửng)', () => {
+      const w = build();
+      const body = w.sim.setup.prepareP1(false);
+      moveTo(w, 'R1', 'P1', C.TCP_Z_MM.R1_PICK);
+      const tool = w.sim.yrcs.R1.tool;
+      tool.setOutput(1, true); tool.update(DT);
+      assertTrue(!!tool.held);
+      let fault = 0;
+      tool.events.on('dropFault', () => { fault++; });
+      moveTo(w, 'R1', 'P1', 100);                 // trên băng tải, không có receptacle
+      tool.setOutput(1, false);
+      assertEq(fault, 1);
+      assertTrue(!w.model.products.has(body.id), 'vật phải bị loại');
+    });
+
+    test('NG không bao giờ vào nest (thả NG trên nest → dropFault)', () => {
+      const w = build();
+      const body = w.sim.setup.prepareP1(true);
+      moveTo(w, 'R1', 'P1', C.TCP_Z_MM.R1_PICK);
+      const tool = w.sim.yrcs.R1.tool;
+      tool.setOutput(1, true); tool.update(DT);
+      moveTo(w, 'R1', 'S1', C.TCP_Z_MM.R1_PLACE);
+      let fault = 0; tool.events.on('dropFault', () => { fault++; });
+      tool.setOutput(1, false);
+      assertEq(fault, 1, 'NG thả lên nest phải bị từ chối');
+      assertTrue(!w.model.products.has(body.id));
+    });
+
+    test('R2 kẹp 2 ngón: mở 0.070 → khép 0.060 khi OT#(1) bật (mesh theo model); chỉ giữ nắp sau khi khép xong', () => {
+      const w = build();
+      const g = w.sim.yrcs.R2.tool;
+      assertNear(g.gap, C.TOOLING.fingerOpen, 1e-12);
+      moveTo(w, 'R2', 'LP', C.TCP_Z_MM.LID_PICK);
+      g.setOutput(1, true);
+      g.update(DT);
+      assertEq(g.held, null, 'ngón chưa khép xong');
+      for (let i = 0; i < 120; i++) g.update(DT);
+      assertNear(g.gap, C.TOOLING.fingerClosed, 1e-12);
+      assertTrue(!!g.held && w.model.get(g.held.id).kind === 'lid', 'đã kẹp nắp');
+      w.cell.sync(DT);
+      const f = w.cell.tools.R2.fingers;
+      assertNear(f[1].position.x - f[0].position.x, C.TOOLING.fingerClosed + 2 * 0.004, 1e-9, 'khoảng cách tâm 2 ngón khi khép');
+      g.setOutput(1, false);                       // không có thân dưới → dropFault, ngón vẫn mở ra
+      for (let i = 0; i < 120; i++) g.update(DT);
+      assertNear(g.gap, C.TOOLING.fingerOpen, 1e-12);
+    });
+
+    test('R3: tia laser + tia lửa chỉ hiện khi OT#(2) bật; mũi vít quay', () => {
+      const w = build();
+      const m = w.sim.yrcs.R3.tool;
+      const v = w.cell.tools.R3;
+      v.update(DT);
+      assertEq(v.beam.visible, false);
+      m.setOutput(2, true);
+      v.update(DT);
+      assertEq(v.beam.visible, true);
+      assertTrue(v.sparks.every((s) => s.visible));
+      const a0 = v.spindle.rotation.z;
+      v.update(DT);
+      assertTrue(v.spindle.rotation.z !== a0, 'mũi vít phải quay');
+      m.setOutput(2, false);
+      v.update(DT);
+      assertEq(v.beam.visible, false);
+      assertTrue(v.sparks.every((s) => !s.visible));
+    });
+
+    // ════════════════════════ Job INFORM chạy tay ════════════════════════
+    section('Job INFORM từng robot (chạy tay qua IN#/OT#, PLC IDLE)');
+
+    test('R1: thân OK lên nest S1 (≤ 0.1 mm, con của nest), NG vào thùng phế; TCP trong Z1; không nhảy khớp/vật', () => {
+      const w = build();
+      const a = runJobs(w, ['R1']);        // lần 1: OK
+      const b = runJobs(w, ['R1']);        // lần 2: NG
+      const ok = a.releases[0]; const ng = b.releases[0];
+      assertEq(ok.owner.kind, OWNER.IN_NEST);
+      assertTrue(ok.pos.distanceTo(w.table.nestWorldPos(ok.owner.nest)) <= 1e-4, 'OK lệch nest');
+      assertEq(ok.parent, w.table.nests[ok.owner.nest]);
+      assertTrue(ok.snap <= 1e-3, `snap OK ${ok.snap}`);
+      assertEq(ng.owner.kind, OWNER.IN_BIN);
+      assertTrue(ng.pos.y >= 0.80 - 1e-9 && ng.pos.y <= 0.90, `NG y = ${ng.pos.y}`);
+      assertEq(ng.parent, w.fixtures.bin.group);
+      assertMon(a.mons[0], 'R1 OK'); assertMon(b.mons[0], 'R1 NG');
+      assertTrue(Math.max(a.mons[0].maxBoxY, b.mons[0].maxBoxY) <= 1.10, 'hộp bao SCARA');
+      assertTrue(a.time > 3 && a.time < 12, `thời gian job ${a.time.toFixed(1)} s`);
+      assertTrue(w.sim.yrcs.R1.isHome(), 'kết thúc ở HOME');
+      assertEq(w.model.validate().length, 0, w.model.validate().join('; '));
+    });
+
+    test('R1 chạy 20 lần: không rò rỉ geometry / child của cảnh / vật trong model', () => {
+      const w = build();
+      const geoCount = () => { const s = new Set(); w.scene.traverse((o) => { if (o.geometry) s.add(o.geometry.uuid); }); return s.size; };
+      runJobs(w, ['R1']);
+      const g1 = geoCount(); const c1 = w.scene.children.length;
+      for (let i = 0; i < 19; i++) runJobs(w, ['R1']);
+      assertEq(geoCount(), g1, 'số geometry không đổi');
+      assertEq(w.scene.children.length, c1, 'số child của cảnh không đổi');
+      assertTrue(w.model.products.size <= 10, `vật trong model: ${w.model.products.size}`);
+      assertTrue(w.products.bodyPool.created <= 10, `pool thân đã tạo ${w.products.bodyPool.created}`);
+    });
+
+    test('R2: nắp lên thân đúng (XY ≤ 0.5 mm, đáy = 0.830 ± 0.0001), con của thân, không xuyên; TCP trong Z2', () => {
+      const w = build();
+      const { mons, releases } = runJobs(w, ['R2']);
+      const r = releases[0];
+      const lid = r.product; const body = w.model.get(lid.owner.body);
+      const bv = w.products.views.get(body.id);
+      w.scene.updateMatrixWorld(true);
+      const bBox = new THREE.Box3().setFromObject(bv.children[0]);
+      const lBox = new THREE.Box3().setFromObject(r.view);
+      const inter = bBox.clone().intersect(lBox);
+      const vol = inter.isEmpty() ? 0 : (inter.max.x - inter.min.x) * (inter.max.y - inter.min.y) * (inter.max.z - inter.min.z);
+      assertTrue(Math.hypot(r.pos.x - 0, r.pos.z - (-0.30)) <= 5e-4, `XY lệch ${Math.hypot(r.pos.x, r.pos.z + 0.30) * 1000} mm`);
+      assertNear(r.pos.y, 0.830, 1e-4, 'đáy nắp');
+      assertEq(r.parent, bv, 'nắp là con của thân');
+      assertTrue(vol <= 1e-9, `thể tích giao nắp–thân ${vol}`);
+      assertTrue(r.snap <= 1e-3, `snap ${r.snap}`);
+      assertMon(mons[0], 'R2');
+      assertTrue([...w.model.products.values()].some((p) => p.kind === 'lid' && p.owner.kind === OWNER.IN_MAGAZINE), 'khay tự nạp lại nắp');
+    });
+
+    test('R3: TCP qua đúng 4 góc theo thứ tự (≤ 0.5 mm), thẳng đường < 0.1 mm, Y = 0.846, laser chỉ khi OT#(2); thân được đánh dấu đã siết', () => {
+      const w = build();
+      const corners = ['C1', 'C2', 'C3', 'C4c'].map((id) => { const p = worldOf('R3', id, C.TCP_Z_MM.LASER); return new THREE.Vector3(p.x, p.y, p.z); });
+      const firstHit = corners.map(() => -1);
+      let dev = 0; let yMin = Infinity; let yMax = -Infinity; let beamBad = 0; let on = 0;
+      const t = new THREE.Vector3(); const ab = new THREE.Vector3(); const ap = new THREE.Vector3();
+      const tool = w.sim.yrcs.R3.tool;
+      let i = 0;
+      const { mons } = runJobs(w, ['R3'], {
+        perStep: () => {
+          i++;
+          w.cell.robots.R3.getTcpWorld(t);
+          corners.forEach((c, k) => { if (firstHit[k] < 0 && t.distanceTo(c) <= 5e-4) firstHit[k] = i; });
+          if (w.cell.tools.R3.beam.visible !== tool.out2) beamBad++;
+          if (!tool.out2) return;
+          on++;
+          // khoảng cách tới đa tuyến C1→C2→C3→C4 (min theo đoạn)
+          let best = Infinity;
+          for (let k = 0; k < 3; k++) {
+            ab.subVectors(corners[k + 1], corners[k]); ap.subVectors(t, corners[k]);
+            const s = Math.min(1, Math.max(0, ap.dot(ab) / ab.lengthSq()));
+            best = Math.min(best, ap.sub(ab.multiplyScalar(s)).length());
+          }
+          dev = Math.max(dev, best);
+          yMin = Math.min(yMin, t.y); yMax = Math.max(yMax, t.y);
+        },
+      });
+      assertTrue(firstHit.every((h) => h > 0), `chưa qua đủ 4 góc: ${firstHit}`);
+      assertTrue(firstHit.every((h, k) => k === 0 || h > firstHit[k - 1]), `sai thứ tự góc: ${firstHit}`);
+      assertTrue(on > 100, 'phải có các bước contour');
+      assertTrue(dev < 1e-4, `lệch đường thẳng ${(dev * 1000).toFixed(4)} mm`);
+      assertTrue(yMin >= 0.846 - 5e-4 && yMax <= 0.846 + 5e-4, `Y_TCP ∈ [${yMin}, ${yMax}]`);
+      assertEq(beamBad, 0, 'tia laser chỉ hiện khi OT#(2) bật');
+      assertMon(mons[0], 'R3');
+      assertEq(tool.out2, false);
+      const body = [...w.model.products.values()].find((p) => p.kind === 'body');
+      assertTrue(body.screwed, 'thân phải được đánh dấu đã siết sau khi R3 tắt laser');
+    });
+
+    test('R4: 4 sản phẩm vào đúng 4 ô (≤ 0.5 mm, đáy 0.804, cách nhau 0.07), thùng đầy; mang qua thành thùng ≥ 0.89', () => {
+      const w = build();
+      const placed = [];
+      let carryMin = Infinity;
+      const pv = new THREE.Vector3();
+      for (let k = 0; k < 4; k++) {
+        const { mons, releases } = runJobs(w, ['R4'], {
+          perStep: () => {
+            const h = w.sim.yrcs.R4.tool.held;
+            if (!h) return;
+            w.products.views.get(h.id).getWorldPosition(pv);
+            const c4 = C.OUTFEED.c4;
+            const dx = Math.abs(pv.x - c4.x); const dz = Math.abs(pv.z - c4.z);
+            const inner = C.PRODUCT.carton.inner / 2;
+            if ((dx > inner || dz > inner) && Math.hypot(dx, dz) < 0.2) carryMin = Math.min(carryMin, pv.y);
+          },
+        });
+        assertMon(mons[0], `R4 #${k}`);
+        placed.push(releases[0]);
+      }
+      placed.forEach((p, k) => {
+        const s = C.cartonSlot(k);
+        assertEq(p.owner.slot, k, `ô ${k}`);
+        assertTrue(Math.hypot(p.pos.x - s.x, p.pos.z - s.z) <= 5e-4, `ô ${k} lệch XZ`);
+        assertNear(p.pos.y, 0.804, 1e-4, `ô ${k} đáy`);
+        assertTrue(!!p.product.lidId, `ô ${k} thiếu nắp`);
+        assertTrue(p.snap <= 1e-3, `snap ô ${k}: ${p.snap}`);
+      });
+      assertNear(placed[0].pos.distanceTo(placed[1].pos), 0.07, 5e-4);
+      assertNear(placed[0].pos.distanceTo(placed[2].pos), 0.07, 5e-4);
+      assertNear(placed[2].pos.distanceTo(placed[3].pos), 0.07, 5e-4);
+      const carton = w.sim.outfeed.carton();
+      assertTrue(!!carton && carton.isFull, 'thùng phải đầy');
+      assertTrue(carryMin >= 0.89, `đáy sản phẩm thấp nhất khi qua thành thùng = ${carryMin}`);
+      assertEq(w.model.validate().length, 0, w.model.validate().join('; '));
+    });
+
+    test('4 job chạy song song: mỗi TCP luôn trong vùng của mình, khớp hợp lệ, model nhất quán', () => {
+      const w = build();
+      const { mons } = runJobs(w, IDS);
+      mons.forEach((m, i) => assertMon(m, IDS[i]));
+      assertEq(w.model.validate().length, 0, w.model.validate().join('; '));
+    });
+
+    await run();
+  </script>
+</body>
+</html>

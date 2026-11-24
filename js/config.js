@@ -1,0 +1,549 @@
+// ★ NGUỒN SỰ THẬT của toàn bộ bố cục / kích thước / thông số (CLAUDE.md §4).
+// Quy ước: toạ độ Three.js (Y-up), đơn vị MÉT, trừ khi tên có hậu tố _mm / Deg.
+// Cấm hard-code các số này ở tệp khác — hãy dùng các hàm dẫn xuất ở cuối tệp.
+import { DEG, MM, bfToRobotWorld, robotWorldToBf, rToTxyz, tToRxyz } from './utils/coords.js';
+import { aabbGap, pointInRect, pointRectDistance, wrapAngle } from './utils/math.js';
+import { LayoutError } from './utils/assert.js';
+import { getKin } from './kinematics/robotKin.js';
+
+/** Đóng băng đệ quy để tránh sửa nhầm cấu hình lúc chạy. */
+function deepFreeze(o) {
+  Object.values(o).forEach((v) => {
+    if (v && typeof v === 'object') deepFreeze(v);
+  });
+  return Object.freeze(o);
+}
+
+// ───────────────────────── 4.1 Hằng số mặt phẳng & mô phỏng ─────────────────────────
+export const FLOOR_Y = 0.0;
+export const DECK_TOP_Y = 0.78;   // mặt bàn máy
+export const WORK_Y = 0.80;       // mặt làm việc: băng tải, sàn nest, mặt đế robot, khay nắp
+export const SIM_DT = 1 / 120;    // bước mô phỏng cố định (s) ≈ chu kỳ scan MP3300
+
+export const SIM = deepFreeze({
+  MAX_FRAME_DT: 0.05,   // kẹp dt thực (s)
+  MAX_STEPS: 8,         // tối đa bước mô phỏng / khung
+  SPEED_MIN: 0.2,
+  SPEED_MAX: 3.0,
+  SPEED_STEP: 0.1,
+  SPEED_DEFAULT: 1.0,
+});
+
+export const TIMING = deepFreeze({
+  T_INDEX: 1.0,         // s — mâm xoay 90°
+  T_VISION: 0.8,        // s — camera chấm OK/NG
+  T_VACUUM: 0.3,        // s — chờ chân không
+  T_GRIP: 0.3,          // s — chờ kẹp
+  T_SCREW: 0.4,         // s — mỗi góc vít/laser
+  INFEED_SPEED: 0.20,   // m/s
+  OUTFEED_SPEED: 0.25,  // m/s
+  CAMERA_MOVE: 0.8,     // s (thời gian thực) — chuyển camera preset
+});
+
+/** Máy chủ HSES giả (YRC1000micro, CLAUDE.md §6.5). Thời gian tính theo thời gian MÔ PHỎNG. */
+export const UDP = deepFreeze({
+  PORT: 10040,                    // cổng UDP của High-Speed Ethernet Server
+  HEADER_SIZE: 32,                // byte — header 24 + sub-header lệnh 8
+  IDENT: 'YERC',                  // 4 byte đầu gói (đọc LE = 0x43524559)
+  CLIENT_IP: '192.168.255.1',     // IP giả của SCADA/PLC
+  IPS: { R1: '192.168.255.11', R2: '192.168.255.12', R3: '192.168.255.13', R4: '192.168.255.14' },
+  POLL_HZ: 10,                    // thăm dò mỗi robot
+  LATENCY_MIN: 0.005,             // s — độ trễ khứ hồi giả
+  LATENCY_MAX: 0.020,
+  TIMEOUT: 0.5,                   // s — không có phản hồi hợp lệ ⇒ TIMEOUT
+  LOG_MAX: 48,                    // số gói giữ lại trong log
+  SEED: 10040,                    // seed PRNG cho độ trễ (tái lập được)
+  PULSE_PER_DEG: 1000,            // xung / độ (khớp quay)
+  PULSE_PER_MM: 1000,             // xung / mm (J3 tịnh tiến của SCARA)
+  JOG_SPEED_FRAC: 0.4,            // tốc độ khớp khi jog / lệnh di chuyển tay (tỉ lệ tốc độ tối đa)
+  JOG_LINEAR_SPEED: 0.10,         // m/s — tốc độ MOVL mặc định của lệnh di chuyển tay
+});
+
+export const NG_RATE = 0.15;
+
+// ───────────────────────── 4.2 Mâm xoay & 4 trạm ─────────────────────────
+export const TABLE = deepFreeze({
+  cx: 0, cz: 0,             // tâm mâm = gốc XZ
+  radius: 0.42,             // bán kính tấm mâm
+  pitchRadius: 0.30,        // vòng tròn nest
+  nestSize: 0.075,          // nest vuông
+  nestDepth: 0.003,         // ô lõm: sàn nest = WORK_Y, mặt tấm mâm cao hơn 3 mm
+  bezelOuter: 0.455,        // vành tĩnh bao quanh
+  bezelInner: 0.425,
+  stationsCount: 4,
+  indexAngle: Math.PI / 2,  // mỗi lần index quay −90° (CW nhìn từ trên xuống)
+});
+
+const R = TABLE.pitchRadius;
+/** Thứ tự trạm: Ô1 Tây → Ô2 Bắc → Ô3 Đông → Ô4 Nam (CW nhìn từ trên). */
+export const STATIONS = deepFreeze([
+  { id: 'S1', index: 0, robot: 'R1', name: 'Tây', x: -R, z: 0 },
+  { id: 'S2', index: 1, robot: 'R2', name: 'Bắc', x: 0, z: -R },
+  { id: 'S3', index: 2, robot: 'R3', name: 'Đông', x: R, z: 0 },
+  { id: 'S4', index: 3, robot: 'R4', name: 'Nam', x: 0, z: R },
+]);
+
+// ───────────────────────── Bàn máy ─────────────────────────
+export const DECK = deepFreeze({
+  xMin: -1.30, xMax: 1.05, zMin: -0.95, zMax: 0.97,
+  thickness: 0.05,
+});
+
+// ───────────────────────── 4.3 Băng tải & thiết bị phụ trợ ─────────────────────────
+export const INFEED = deepFreeze({
+  xMin: -1.95, xMax: -0.92, z: 0, width: 0.14,
+  spawnX: -1.85,
+  p1: { x: -1.00, z: 0 },            // điểm gắp R1 (tâm thân khi dừng)
+  stopperX: -0.95,
+  sensorX: -0.97,                    // tia quang DI_11 — bắt mép trước thân
+  sensorZOffset: 0.09,
+  camera: { lensX: -1.00, lensY: 1.25, lensZ: 0, postZ: 0.30 },
+});
+
+export const OUTFEED = deepFreeze({
+  xMin: -0.05, xMax: 1.65, z: 1.10, width: 0.22,
+  spawnX: 0.05,
+  c4: { x: 0.40, z: 1.10 },          // vị trí xếp: tâm thùng
+  exitX: 1.55,
+});
+
+export const FIXTURES = deepFreeze({
+  bin: { x: -1.05, z: -0.40, size: 0.16, height: 0.10 },      // thùng phế phẩm
+  lidMagazine: { x: 0.36, z: -0.70, size: 0.12 },             // vị trí gắp nắp LP
+});
+
+/** 4 ô trong thùng: offset so với C4 (m), thứ tự xếp k0→k3. */
+export const CARTON_SLOT_OFFSETS = deepFreeze([
+  [-0.035, -0.035],
+  [+0.035, -0.035],
+  [-0.035, +0.035],
+  [+0.035, +0.035],
+]);
+
+// ───────────────────────── 4.7 Sản phẩm & cao độ gắp/đặt ─────────────────────────
+export const PRODUCT = deepFreeze({
+  body: { w: 0.060, d: 0.060, h: 0.030, wall: 0.004 },
+  lid: { w: 0.060, d: 0.060, h: 0.006 },
+  assembledH: 0.036,
+  carton: { outer: 0.170, height: 0.050, inner: 0.150, floor: 0.004 },
+});
+
+/** Z_BF (mm) của TCP tại từng thao tác, đo từ mặt phẳng làm việc. */
+export const TCP_Z_MM = deepFreeze({
+  R1_PICK: 30, R1_PLACE: 30, BIN_DROP: 120,
+  LID_PICK: 3, LID_PLACE: 33,
+  LASER: 46,
+  R4_PICK: 36, R4_PLACE: 40,
+});
+
+export const R3_CONTOUR_HALF = 0.022; // m — nửa cạnh hình vuông contour quanh tâm Ô3
+
+/** Dung sai & thông số đầu công tác (CLAUDE.md §5.8, TASK Task 5–6). */
+export const TOOLING = deepFreeze({
+  pickTol: 0.002,        // m — TCP cách điểm hút/kẹp ≤ 2 mm mới giữ được vật
+  snapRadius: 0.010,     // m — thả vật: snap vào Receptacle gần nhất trong bán kính 10 mm
+  binDropMargin: 0.04,   // m — thả vào thùng phế từ trên: cho phép cao hơn đáy thùng tới (cao thùng + margin)
+  settleTime: 0.10,      // s (mô phỏng) — vật vừa gắp trượt êm về đúng vị trí giữ, tránh nhảy hình
+  fingerOpen: 0.070,     // m — khe hở 2 ngón kẹp khi mở
+  fingerClosed: 0.060,   // m — khe hở khi kẹp nắp (= bề ngang nắp)
+  fingerSpeed: 0.06,     // m/s — tốc độ đóng/mở ngón kẹp
+  screwSpinRate: 40,     // rad/s — mũi vít quay khi OT#(2) bật
+});
+
+// ───────────────────────── 4.4 / 4.6 Robot ─────────────────────────
+const R1_YAW_DEG = -Math.atan2(0.34, 0.66) / DEG; // = −27.258°: trục +X_BF hướng về tâm mâm
+
+export const ROBOTS = deepFreeze({
+  R1: {
+    id: 'R1', name: 'Robot 1', type: 'SCARA', dof: 4, station: 'S1',
+    base: { x: -0.66, z: -0.34 }, yawDeg: R1_YAW_DEG, baseRadius: 0.06,
+    spec: { L1: 0.30, L2: 0.30, quillStroke: 0.15, armPlaneH: 0.22, toolLength: 0.07, reach: 0.60 },
+    // J1,J2,J4 (độ) · J3 (m)
+    limits: { min: [-150, -150, 0, -200], max: [150, 150, 0.15, 200] },
+    maxSpeed: [360, 360, 0.5, 720],           // °/s, °/s, m/s, °/s
+    zTravel_mm: 100, hApp_mm: 50,
+    home_mm: { x: 200, y: 0, z: 100 },
+    tool: 'Vacuum head',
+    color: '#e6e8ec', accent: '#ff7a1a',
+  },
+  R2: {
+    id: 'R2', name: 'Robot 2', type: 'MotoMINI', dof: 6, station: 'S2',
+    base: { x: 0, z: -0.70 }, yawDeg: -90, baseRadius: 0.07,
+    spec: { d1: 0.15, a2: 0.26, d4: 0.24, d6: 0.04, toolLength: 0.12, reach: 0.50 },
+    limits: { min: [-170, -90, -120, -170, -120, -270], max: [170, 120, 120, 170, 120, 270] },
+    maxSpeed: [300, 300, 300, 300, 300, 300],
+    zTravel_mm: 150, hApp_mm: 50,
+    home_mm: { x: 150, y: 0, z: 150 },
+    tool: 'Gripper 2 ngón',
+    color: '#1e6fd9', accent: '#ffffff',
+  },
+  R3: {
+    id: 'R3', name: 'Robot 3', type: 'MotoMINI', dof: 6, station: 'S3',
+    base: { x: 0.70, z: 0 }, yawDeg: 180, baseRadius: 0.07,
+    spec: { d1: 0.15, a2: 0.26, d4: 0.24, d6: 0.04, toolLength: 0.12, reach: 0.50 },
+    limits: { min: [-170, -90, -120, -170, -120, -270], max: [170, 120, 120, 170, 120, 270] },
+    maxSpeed: [300, 300, 300, 300, 300, 300],
+    zTravel_mm: 150, hApp_mm: 50,
+    home_mm: { x: 150, y: 0, z: 150 },
+    tool: 'Đầu vít / laser',
+    color: '#1e6fd9', accent: '#ffffff',
+  },
+  R4: {
+    id: 'R4', name: 'Robot 4', type: '6-DOF lớn', dof: 6, station: 'S4',
+    base: { x: 0, z: 0.80 }, yawDeg: 90, baseRadius: 0.09,
+    spec: { d1: 0.30, a2: 0.45, d4: 0.40, d6: 0.08, toolLength: 0.18, reach: 0.85 },
+    limits: { min: [-170, -90, -130, -180, -125, -360], max: [170, 130, 130, 180, 125, 360] },
+    maxSpeed: [200, 200, 200, 200, 200, 200],
+    zTravel_mm: 200, hApp_mm: 50,
+    home_mm: { x: 250, y: 0, z: 200 },
+    tool: 'Giác hút',
+    color: '#144a9c', accent: '#ffffff',
+  },
+});
+
+export const ROBOT_IDS = Object.freeze(['R1', 'R2', 'R3', 'R4']);
+
+/**
+ * Yaw BF (rad) làm cho hướng tool trùng trục thế giới (yaw thế giới = 0) — khớp hướng thân/nắp/nest,
+ * nên vật gắp lên không bị xoay. R1 (yaw −27.26°) → +27.26°; R2 (−90°) → +90°; R4 (+90°) → −90°.
+ * R3 (180°) không gắp vật: lật 180° về 0 để J6 không bị IK quấn góc (±π) giữa các góc contour.
+ */
+export function alignedYaw(cfg) {
+  const a = wrapAngle(-cfg.yawDeg * DEG);
+  return Math.abs(a) > 0.75 * Math.PI ? a - Math.sign(a) * Math.PI : a;
+}
+
+/**
+ * Thùng phế: vật bỏ đi nên xoay đầu hút tuỳ ý. Giữ yaw thế giới = 0 thì J4 SCARA tại thùng phế = 237° > giới hạn 200°
+ * (không đi liên tục được); xoay thêm −170° đưa J4 về 67.7° và đi liên tục từ P1 (171°).
+ */
+export const BIN_YAW_OFFSET_DEG = -170;
+
+// ───────────────────────── 4.9 Vùng làm việc an toàn của TCP ─────────────────────────
+export const MIN_ZONE_GAP = 0.05;          // m — khe hở tối thiểu giữa 2 vùng
+export const MIN_BASE_CLEARANCE = 0.05;    // m — đế robot cách mép mâm
+export const HOME_MIN_RADIUS = 0.50;       // m — HOME phải nằm ngoài đĩa mâm
+export const MAX_REACH_RATIO = 0.85;       // điểm làm việc ≤ 85 % tầm với
+
+export const ZONES = deepFreeze([
+  { id: 'Z1', robot: 'R1', xMin: -1.15, xMax: -0.18, zMin: -0.52, zMax: 0.12, yMin: WORK_Y, yMax: 1.30 },
+  { id: 'Z2', robot: 'R2', xMin: -0.12, xMax: 0.50, zMin: -0.90, zMax: -0.20, yMin: WORK_Y, yMax: 1.30 },
+  { id: 'Z3', robot: 'R3', xMin: 0.14, xMax: 0.60, zMin: -0.12, zMax: 0.12, yMin: WORK_Y, yMax: 1.30 },
+  { id: 'Z4', robot: 'R4', xMin: -0.12, xMax: 0.60, zMin: 0.20, zMax: 1.30, yMin: WORK_Y, yMax: 1.30 },
+]);
+
+// ───────────────────────── Camera presets (CLAUDE.md §7) ─────────────────────────
+export const CAMERA_PRESETS = deepFreeze([
+  { id: 'overview', label: 'Overview', position: [0.9, 2.4, 3.2], target: [-0.1, 0.85, 0.15] },
+  { id: 'robot1', label: 'Robot 1', position: [-1.4, 1.5, 0.9], target: [-0.7, 0.9, -0.1] },
+  { id: 'robot2', label: 'Robot 2', position: [-0.8, 1.4, -1.3], target: [0.1, 0.9, -0.5] },
+  { id: 'robot3', label: 'Robot 3', position: [1.7, 1.4, -0.7], target: [0.5, 0.9, 0.0] },
+  { id: 'robot4', label: 'Robot 4', position: [1.4, 1.5, 1.9], target: [0.3, 0.9, 0.9] },
+  // Lệch z +0.05 để tránh suy biến cực của OrbitControls; Bắc ở phía trên màn hình.
+  { id: 'topdown', label: 'Top-Down', position: [-0.15, 3.4, 0.22], target: [-0.15, 0.0, 0.17] },
+]);
+
+// ───────────────────────── Bảng màu cảnh 3D ─────────────────────────
+export const PALETTE = deepFreeze({
+  background: '#0b0f14',
+  floor: '#151b22',
+  gridMajor: '#2a3744',
+  gridMinor: '#1c2530',
+  deck: '#3b4757',
+  deckSkirt: '#1b222a',
+  frame: '#3a4654',
+  plate: '#566170',
+  nestFloor: '#2a323d',
+  bezel: '#232b35',
+  nestTicks: ['#ffcc00', '#00c2d1', '#ff4fa3', '#ff7a1a'],
+  zones: { Z1: '#ff7a1a', Z2: '#00c2d1', Z3: '#ff4fa3', Z4: '#3ddc84' },
+  marker: '#3ddc84',
+  markerHome: '#ffcc00',
+  body: '#c8ced6',
+  lid: '#2a7fff',
+  carton: '#b98b5e',
+});
+
+// ───────────────────────── Hàm dẫn xuất (dùng thay cho hard-code) ─────────────────────────
+
+/** Điểm trạm (Three, m) — tâm nest tại mặt làm việc. */
+export function stationPoint(id) {
+  const s = STATIONS.find((st) => st.id === id);
+  if (!s) throw new Error(`Trạm không tồn tại: ${id}`);
+  return { x: s.x, y: WORK_Y, z: s.z };
+}
+
+/** Thông tin đế robot (Three): vị trí trên mặt làm việc + yaw. */
+export function robotBase(id) {
+  const r = ROBOTS[id];
+  if (!r) throw new Error(`Robot không tồn tại: ${id}`);
+  return { x: r.base.x, y: WORK_Y, z: r.base.z, yawDeg: r.yawDeg, yawRad: r.yawDeg * DEG, radius: r.baseRadius };
+}
+
+/** Vị trí tâm ô thùng k (0…3), y = sàn thùng (Three, m). */
+export function cartonSlot(k) {
+  const o = CARTON_SLOT_OFFSETS[k];
+  if (!o) throw new Error(`Ô thùng không tồn tại: ${k}`);
+  return { x: OUTFEED.c4.x + o[0], y: WORK_Y + PRODUCT.carton.floor, z: OUTFEED.c4.z + o[1] };
+}
+
+/** Vùng AABB của robot. */
+export function zoneOf(robotId) {
+  return ZONES.find((z) => z.robot === robotId);
+}
+
+function resolveRobot(robotOrId) {
+  return typeof robotOrId === 'string' ? ROBOTS[robotOrId] : robotOrId;
+}
+
+/**
+ * Điểm trong Base Frame (mm) → Three (m).
+ * Z_BF = chiều cao so với mặt làm việc.
+ */
+export function bfToWorld(robotOrId, x_mm, y_mm, z_mm = 0) {
+  const r = resolveRobot(robotOrId);
+  const baseR = tToRxyz(r.base.x, WORK_Y, r.base.z); // đế trong Robot World (mm)
+  const w = bfToRobotWorld(baseR.x_mm, baseR.y_mm, r.yawDeg, x_mm, y_mm);
+  return rToTxyz(w.X_mm, w.Y_mm, baseR.z_mm + z_mm);
+}
+
+/** Điểm Three (m) → Base Frame (mm): {x_mm,y_mm,z_mm}. */
+export function worldToBf(robotOrId, x, y, z) {
+  const r = resolveRobot(robotOrId);
+  const baseR = tToRxyz(r.base.x, WORK_Y, r.base.z);
+  const p = tToRxyz(x, y, z);
+  const bf = robotWorldToBf(baseR.x_mm, baseR.y_mm, r.yawDeg, p.x_mm, p.y_mm);
+  return { x_mm: bf.x_mm, y_mm: bf.y_mm, z_mm: p.z_mm - baseR.z_mm };
+}
+
+/** Điểm HOME của robot (Three, m): TCP ở mặt phẳng làm việc + Z_BF. */
+export function homePoint(robotOrId) {
+  const r = resolveRobot(robotOrId);
+  return bfToWorld(r, r.home_mm.x, r.home_mm.y, r.home_mm.z);
+}
+
+/**
+ * Các điểm làm việc của robot (Three xz, m) kèm Z_BF (mm) của TCP.
+ * Thứ tự và tên theo CLAUDE.md §4.5.
+ * @returns {{id:string,x:number,z:number,zBF_mm:number}[]}
+ */
+export function workPoints(robotId) {
+  const st = (id) => stationPoint(id);
+  switch (robotId) {
+    case 'R1':
+      return [
+        { id: 'P1', x: INFEED.p1.x, z: INFEED.p1.z, zBF_mm: TCP_Z_MM.R1_PICK },
+        { id: 'S1', x: st('S1').x, z: st('S1').z, zBF_mm: TCP_Z_MM.R1_PLACE },
+        { id: 'BIN', x: FIXTURES.bin.x, z: FIXTURES.bin.z, zBF_mm: TCP_Z_MM.BIN_DROP },
+      ];
+    case 'R2':
+      return [
+        { id: 'LP', x: FIXTURES.lidMagazine.x, z: FIXTURES.lidMagazine.z, zBF_mm: TCP_Z_MM.LID_PICK },
+        { id: 'S2', x: st('S2').x, z: st('S2').z, zBF_mm: TCP_Z_MM.LID_PLACE },
+      ];
+    case 'R3': {
+      const c = st('S3');
+      const h = R3_CONTOUR_HALF;
+      return [
+        { id: 'S3', x: c.x, z: c.z, zBF_mm: TCP_Z_MM.LASER },
+        // Thứ tự góc (BF): (422,−22) → (378,−22) → (378,+22) → (422,+22)
+        { id: 'C1', x: c.x - h, z: c.z - h, zBF_mm: TCP_Z_MM.LASER },
+        { id: 'C2', x: c.x + h, z: c.z - h, zBF_mm: TCP_Z_MM.LASER },
+        { id: 'C3', x: c.x + h, z: c.z + h, zBF_mm: TCP_Z_MM.LASER },
+        { id: 'C4c', x: c.x - h, z: c.z + h, zBF_mm: TCP_Z_MM.LASER },
+      ];
+    }
+    case 'R4':
+      return [
+        { id: 'S4', x: st('S4').x, z: st('S4').z, zBF_mm: TCP_Z_MM.R4_PICK },
+        { id: 'C4', x: OUTFEED.c4.x, z: OUTFEED.c4.z, zBF_mm: TCP_Z_MM.R4_PLACE },
+        ...[0, 1, 2, 3].map((k) => ({
+          id: `K${k}`, x: cartonSlot(k).x, z: cartonSlot(k).z, zBF_mm: TCP_Z_MM.R4_PLACE,
+        })),
+      ];
+    default:
+      throw new Error(`Robot không tồn tại: ${robotId}`);
+  }
+}
+
+/** Z_BF (mm) lớn nhất mà TCP của SCARA với tới (J3 = 0). */
+function scaraMaxTcpZ_mm(robot) {
+  return (robot.spec.armPlaneH - robot.spec.toolLength) / MM;
+}
+
+/** Cao độ tiếp cận (Z_BF, mm) phía trên điểm gắp/đặt; SCARA bị chặn bởi hành trình quill. */
+export function approachZ_mm(robot, zBF_mm) {
+  const raw = zBF_mm + robot.hApp_mm;
+  return robot.dof === 4 ? Math.min(raw, scaraMaxTcpZ_mm(robot)) : raw;
+}
+
+/** Cao độ lướt (Z_BF, mm) khi di chuyển ngang qua điểm này. */
+export function travelZ_mm(robot, zBF_mm) {
+  if (robot.dof === 4) return Math.min(Math.max(robot.zTravel_mm, zBF_mm), scaraMaxTcpZ_mm(robot));
+  return Math.max(robot.zTravel_mm, zBF_mm + robot.hApp_mm);
+}
+
+/**
+ * Báo cáo tầm với & IK cho mọi điểm làm việc (3 cao độ: pick / approach / travel) và HOME.
+ * ratio = r / tầm với ngang tối đa (r = khoảng cách ngang từ trục J1 tới TCP).
+ * @param {object} [robots]
+ * @returns {{robot:string,point:string,variant:string,x_mm:number,y_mm:number,z_mm:number,
+ *   r_mm:number,reach_mm:number,ratio:number,ok:boolean,error:string|null}[]}
+ */
+export function reachReport(robots = ROBOTS) {
+  const rows = [];
+  for (const id of Object.keys(robots)) {
+    const robot = robots[id];
+    const kin = getKin(robot);
+    const ik = { ok: false, error: null, q: new Array(robot.dof).fill(0) };
+    const push = (point, variant, x_mm, y_mm, z_mm) => {
+      const t = { x: x_mm * MM, y: y_mm * MM, z: z_mm * MM, yaw: 0 };
+      const res = kin.ik(t, ik);
+      const r = Math.hypot(x_mm, y_mm);
+      rows.push({
+        robot: id, point, variant, x_mm, y_mm, z_mm,
+        r_mm: r, reach_mm: kin.reach / MM, ratio: r / (kin.reach / MM),
+        ok: res.ok, error: res.error,
+      });
+    };
+    for (const p of workPoints(id)) {
+      const y = WORK_Y + p.zBF_mm * MM;
+      const bf = worldToBf(robot, p.x, y, p.z);
+      push(p.id, 'pick', bf.x_mm, bf.y_mm, p.zBF_mm);
+      push(p.id, 'approach', bf.x_mm, bf.y_mm, approachZ_mm(robot, p.zBF_mm));
+      push(p.id, 'travel', bf.x_mm, bf.y_mm, travelZ_mm(robot, p.zBF_mm));
+    }
+    push('HOME', 'home', robot.home_mm.x, robot.home_mm.y, robot.home_mm.z);
+  }
+  return rows;
+}
+
+// ───────────────────────── Kiểm tra bố cục ─────────────────────────
+
+const INFEED_RECT = Object.freeze({
+  xMin: INFEED.xMin, xMax: INFEED.xMax,
+  zMin: INFEED.z - INFEED.width / 2, zMax: INFEED.z + INFEED.width / 2,
+});
+const OUTFEED_RECT = Object.freeze({
+  xMin: OUTFEED.xMin, xMax: OUTFEED.xMax,
+  zMin: OUTFEED.z - OUTFEED.width / 2, zMax: OUTFEED.z + OUTFEED.width / 2,
+});
+
+/** Chuẩn hóa hiệu hai góc (độ) về [−180, 180]. */
+function yawDiffDeg(a, b) {
+  let d = (a - b) % 360;
+  if (d > 180) d -= 360;
+  if (d < -180) d += 360;
+  return Math.abs(d);
+}
+
+/**
+ * Kiểm tra hình học bố cục (Task 2). Không ném lỗi — trả về danh sách vi phạm (rỗng = hợp lệ).
+ * Phần tầm với / IK được bổ sung ở Task 4.
+ * @param {{zones?:object[], robots?:object}} [over] ghi đè cấu hình (dùng cho test phủ định)
+ * @returns {string[]}
+ */
+export function checkLayout({ zones = ZONES, robots = ROBOTS } = {}) {
+  const errors = [];
+  const err = (m) => errors.push(m);
+  const ids = Object.keys(robots);
+
+  // 1) Các vùng AABB đôi một rời nhau với khe hở ≥ MIN_ZONE_GAP.
+  for (let i = 0; i < zones.length; i++) {
+    for (let j = i + 1; j < zones.length; j++) {
+      const gap = aabbGap(zones[i], zones[j]);
+      if (gap < MIN_ZONE_GAP) {
+        err(`Vùng ${zones[i].id} và ${zones[j].id} khe hở ${gap.toFixed(3)} m < ${MIN_ZONE_GAP} m`);
+      }
+    }
+  }
+
+  // 2) Mỗi robot có đúng một vùng.
+  for (const id of ids) {
+    const n = zones.filter((z) => z.robot === id).length;
+    if (n !== 1) err(`Robot ${id} có ${n} vùng (cần đúng 1)`);
+  }
+
+  // 3) Trạm nằm đúng vòng R và trong tấm mâm; nest không tràn mép.
+  for (const s of STATIONS) {
+    const d = Math.hypot(s.x - TABLE.cx, s.z - TABLE.cz);
+    if (Math.abs(d - TABLE.pitchRadius) > 1e-9) err(`Trạm ${s.id} lệch vòng nest: r=${d}`);
+    if (d + TABLE.nestSize * Math.SQRT1_2 > TABLE.radius) err(`Nest ${s.id} tràn mép mâm`);
+  }
+
+  for (const id of ids) {
+    const r = robots[id];
+    const b = r.base;
+
+    // 4) Đế không chạm mâm: khoảng cách tâm ≥ R_mâm + R_đế + khe hở.
+    const dTable = Math.hypot(b.x - TABLE.cx, b.z - TABLE.cz);
+    const need = TABLE.radius + r.baseRadius + MIN_BASE_CLEARANCE;
+    if (dTable < need) err(`Đế ${id} cách tâm mâm ${dTable.toFixed(3)} m < ${need.toFixed(3)} m`);
+
+    // 5) Trục +X_BF hướng về tâm mâm.
+    // Hướng từ đế tới tâm trong hệ Robot World: (−X, −Y) với X = b.x, Y = −b.z ⇒ atan2(b.z, −b.x).
+    const faceDeg = Math.atan2(b.z - TABLE.cz, TABLE.cx - b.x) / DEG;
+    if (yawDiffDeg(r.yawDeg, faceDeg) > 1e-6) {
+      err(`Yaw ${id} = ${r.yawDeg.toFixed(3)}° không hướng về tâm mâm (${faceDeg.toFixed(3)}°)`);
+    }
+
+    // 6) Đế không chạm băng tải.
+    for (const [name, rect] of [['băng tải vào', INFEED_RECT], ['băng tải ra', OUTFEED_RECT]]) {
+      const dd = pointRectDistance(b.x, b.z, rect);
+      if (dd < r.baseRadius + MIN_BASE_CLEARANCE) err(`Đế ${id} quá gần ${name} (${dd.toFixed(3)} m)`);
+    }
+
+    // 7) Đế không chạm nhau.
+    for (const id2 of ids) {
+      if (id2 <= id) continue;
+      const o = robots[id2];
+      const dd = Math.hypot(b.x - o.base.x, b.z - o.base.z);
+      if (dd < r.baseRadius + o.baseRadius + MIN_BASE_CLEARANCE) err(`Đế ${id} và ${id2} quá gần (${dd.toFixed(3)} m)`);
+    }
+
+    const zone = zones.find((z) => z.robot === id);
+    if (!zone) continue;
+
+    // 8) HOME nằm trong vùng của robot và ngoài đĩa mâm (≥ 0.50 m từ tâm).
+    const h = bfToWorld(r, r.home_mm.x, r.home_mm.y, r.home_mm.z);
+    if (!pointInRect(h.x, h.z, zone)) err(`HOME ${id} (${h.x.toFixed(3)}, ${h.z.toFixed(3)}) nằm ngoài vùng ${zone.id}`);
+    const hr = Math.hypot(h.x - TABLE.cx, h.z - TABLE.cz);
+    if (hr < HOME_MIN_RADIUS) err(`HOME ${id} cách tâm mâm ${hr.toFixed(3)} m < ${HOME_MIN_RADIUS} m`);
+    if (h.y < WORK_Y + r.zTravel_mm * MM - 1e-9) err(`HOME ${id} thấp hơn Z_travel`);
+
+    // 9) Mọi điểm làm việc nằm trong vùng của robot.
+    for (const p of workPoints(id)) {
+      if (!pointInRect(p.x, p.z, zone)) err(`Điểm ${id}:${p.id} (${p.x.toFixed(3)}, ${p.z.toFixed(3)}) nằm ngoài vùng ${zone.id}`);
+    }
+  }
+
+  // 10) Băng tải/thiết bị cách đĩa mâm.
+  for (const [name, rect] of [['băng tải vào', INFEED_RECT], ['băng tải ra', OUTFEED_RECT]]) {
+    const dd = pointRectDistance(TABLE.cx, TABLE.cz, rect);
+    if (dd < TABLE.radius + MIN_BASE_CLEARANCE) err(`${name} quá gần mâm xoay (${dd.toFixed(3)} m)`);
+  }
+
+  // 11) Tầm với & IK (Task 4): spec nhất quán; mọi điểm giải được IK trong giới hạn khớp; r ≤ 85 % tầm.
+  for (const id of ids) {
+    const kin = getKin(robots[id]);
+    if (Math.abs(kin.reach - robots[id].spec.reach) > 1e-9) {
+      err(`Robot ${id}: spec.reach=${robots[id].spec.reach} ≠ tầm tính từ link=${kin.reach}`);
+    }
+  }
+  for (const row of reachReport(robots)) {
+    const tag = `${row.robot}:${row.point}/${row.variant}`;
+    const at = `BF(${row.x_mm.toFixed(1)}, ${row.y_mm.toFixed(1)}, ${row.z_mm.toFixed(0)}) mm`;
+    if (!row.ok) err(`IK ${tag} thất bại (${row.error}) tại ${at}`);
+    if (row.ratio > MAX_REACH_RATIO + 1e-9) {
+      err(`Vượt tầm với ${tag}: ${(row.ratio * 100).toFixed(1)} % > ${MAX_REACH_RATIO * 100} % tại ${at}`);
+    }
+  }
+
+  return errors;
+}
+
+/** Ném LayoutError nếu bố cục vi phạm (gọi trong main.js trước khi dựng cảnh). */
+export function validateLayout() {
+  const errors = checkLayout();
+  if (errors.length) throw new LayoutError(errors);
+}
