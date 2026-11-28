@@ -76,6 +76,11 @@ export class InfeedBelt {
     }
   }
 
+  /** Cập nhật DI_11 khi vật được đặt lên băng lúc băng không chạy (cấp vật chạy thử). */
+  refreshSensor() {
+    this._updateSensor();
+  }
+
   _updateSensor() {
     let active = false;
     for (const p of this.model.beltBodies()) {

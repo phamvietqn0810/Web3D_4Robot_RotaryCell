@@ -201,7 +201,7 @@ export class UdpMock {
       case CMD.SERVO: {
         const v = readI32(d.payload, 0);
         if (d.instance !== 2 || (v !== 1 && v !== 2)) return { status: STATUS_CODE.BAD_DATA };
-        if (v === 2 && this.plc.running) return { status: STATUS_CODE.NOT_ALLOWED };
+        if ((v === 2 && this.plc.running) || !this.plc.remote) return { status: STATUS_CODE.NOT_ALLOWED };
         y.servoOn = v === 1;
         return ok(null);
       }

@@ -1,6 +1,7 @@
 // Mô phỏng headless toàn dây chuyền (Model thuần — chạy được không cần Three.js/DOM, dùng cho test và cho main.js).
 // Mỗi bước SIM_DT theo thứ tự (CLAUDE.md §6.1):  AUTO DEMO → PLC scan → YRC ×4 (INFORM + quỹ đạo + tool)
 //   → băng tải/mâm → cellModel (khay nắp) → zoneGuard → UDP mock (giám sát HSES).
+//   Teach Pendant chạy giữa PLC scan và YRC (đích jog đạt ngay trong bước; E-Stop cắt servo trước khi robot đi).
 import { ROBOT_IDS, SIM_DT } from '../config.js';
 import { Rng, DEFAULT_SEED } from '../utils/rng.js';
 import { CellModel } from './cellModel.js';
@@ -14,10 +15,17 @@ import { UdpMock } from './udpMock.js';
 import { ZoneGuard } from './zoneGuard.js';
 import { AutoDemo, ManualJobs } from './demo.js';
 import { DebugSetup } from './debugSetup.js';
+import { PendantModel } from './teach/pendantModel.js';
+import { TeachStore } from './teach/teachStore.js';
+import { Teaching } from './teach/teaching.js';
+import { Sandbox } from './teach/sandbox.js';
 
 export class Sim {
-  /** @param {{seed?:number, ngRate?:number, autoSpawn?:boolean}} [o] */
-  constructor({ seed = DEFAULT_SEED, ngRate, autoSpawn = true } = {}) {
+  /**
+   * @param {{seed?:number, ngRate?:number, autoSpawn?:boolean, storage?:object}} [o]
+   *   storage: adapter lưu dữ liệu dạy {load, save, backup?}; bỏ trống = bộ nhớ RAM
+   */
+  constructor({ seed = DEFAULT_SEED, ngRate, autoSpawn = true, storage } = {}) {
     this.time = 0;
     this.model = new CellModel({ rng: new Rng(seed), ...(ngRate === undefined ? {} : { ngRate }) });
     this.table = new TableModel();
@@ -31,6 +39,12 @@ export class Sim {
     this.plc = new PLC({
       io: this.io, model: this.model, table: this.table, infeed: this.infeed, outfeed: this.outfeed, yrcs: this.yrcs,
     });
+    // Job INFORM lỗi (vòng lặp treo, tràn biến…) chỉ dừng robot đó và ghi alarm, KHÔNG chốt E-Stop cả ô.
+    // Lỗi chuyển động đặt yrc.fault, PLC tự chốt và ghi alarm nên bỏ qua ở đây.
+    for (const id of ROBOT_IDS) {
+      const y = this.yrcs[id];
+      y.interp.events.on('error', (e) => { if (!y.fault) this.plc.logAlarm(`${id}: ${e.code} — ${e.message}`); });
+    }
     this.zoneGuard = new ZoneGuard(this.yrcs, (msg) => this.plc.latchAlarm(msg));
     this.demo = new AutoDemo({ io: this.io, plc: this.plc });
     this.setup = new DebugSetup({ model: this.model, table: this.table, outfeed: this.outfeed });
@@ -39,13 +53,37 @@ export class Sim {
       yrcs: this.yrcs, plc: this.plc, io: this.io, manual: this.manual,
       manualStatus: () => this.manualStatus(), onAlarm: (msg) => this.plc.logAlarm(msg),
     });
+    this.pendant = new PendantModel({
+      yrcs: this.yrcs, plc: this.plc, io: this.io,
+      idleStatus: () => this.idleStatus(),
+      onKeySwitch: () => this.demo.setEnabled(false),   // gạt khoá chế độ không bao giờ làm ô tự chạy
+    });
+    this.teachStore = new TeachStore({ storage });
+    this.teaching = new Teaching({ store: this.teachStore, pendant: this.pendant, yrcs: this.yrcs });
+    this.sandbox = new Sandbox({
+      model: this.model, infeed: this.infeed, yrcs: this.yrcs, setup: this.setup, pendant: this.pendant,
+      idleStatus: () => this.idleStatus(),
+    });
+    this.pendant.sandbox = this.sandbox;
+    if (this.teachStore.loadError) this.plc.logAlarm(this.teachStore.loadError);
+    this.teachStore.events.on('storageError', (e) => this.plc.logAlarm(e.message));
   }
 
   /**
-   * Có được phép di chuyển/jog tay không: chỉ khi PLC IDLE, không đóng băng sau E-Stop, không có job chạy tay.
+   * Có được phép di chuyển/jog từ SCADA hay HSES không: ô đang rảnh VÀ Pendant ở REMOTE.
    * @returns {{ok:boolean, reason?:string}}
    */
   manualStatus() {
+    const st = this.idleStatus();
+    if (!st.ok || this.plc.remote) return st;
+    return { ok: false, reason: 'Pendant đang ở TEACH/PLAY — gạt về REMOTE' };
+  }
+
+  /**
+   * Ô đang rảnh: PLC IDLE, không đóng băng sau E-Stop, không có job chạy tay.
+   * @returns {{ok:boolean, reason?:string}}
+   */
+  idleStatus() {
     const { plc } = this;
     if (plc.state === PLC_STATE.ESTOP) return { ok: false, reason: 'E-STOP đang chốt — nhả E-STOP rồi RESET' };
     if (plc.running) return { ok: false, reason: 'Hệ đang RUN — nhấn STOP và chờ về IDLE' };
@@ -60,7 +98,10 @@ export class Sim {
     this.demo.update(dt);
     this.manual.update();
     this.plc.update(dt);
+    this.pendant.update(dt);
     for (const id of ROBOT_IDS) this.yrcs[id].step(dt);
+    this.sandbox.update();
+    this.teachStore.flush();                     // điểm do job ghi (SET P1## …) được lưu gộp một lần mỗi bước
     if (this.plc.running) {                      // băng tải chỉ chạy khi PLC RUN (IDLE/E-Stop: đứng yên, giữ nguyên trạng thái)
       this.infeed.update(dt);
       this.outfeed.update(dt);

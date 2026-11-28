@@ -1,11 +1,13 @@
 // Tab 3 — Trình giám sát chương trình INFORM: mã nguồn job của robot được chọn (đúng chuỗi gốc, số dòng 0000…),
-// tô sáng dòng đang chạy theo interpreter.currentLine, trạng thái IN#/OT#, bảng vị trí P### và log lệnh vừa thực thi.
+// tô sáng dòng đang chạy theo interpreter.currentLine, trạng thái IN#/OT#, vùng biến B/I/D, bảng vị trí P### và log lệnh.
 // Chỉ ĐỌC YRC; lắng nghe sự kiện 'exec' của bộ thông dịch CHỈ khi tab đang hiện (không rò rỉ listener).
 import { ROBOT_IDS, ROBOTS } from '../config.js';
 import { el, setText, setOn, fmtSim } from './dom.js';
+import { VarPanel } from './varPanel.js';
 
 const LOG_ROWS = 12;
-const LOGGED = new Set(['MOVJ', 'MOVL', 'DOUT', 'TIMER', 'WAIT', 'JUMP', 'CALL']);
+const LOGGED = new Set(['MOVJ', 'MOVL', 'MOVC', 'DOUT', 'PULSE', 'DIN', 'TIMER', 'WAIT', 'PAUSE', 'JUMP', 'CALL', 'RET',
+  'IF', 'SPEED', 'SET', 'SETP', 'ADD', 'SUB', 'INC', 'DEC', 'AND', 'OR']);
 const IO_N = 8;
 const IN_HINT = ['cho phép chạy chu trình', 'có việc (WORK)', 'NG (R1) / bit0 ô thùng (R4)', 'bit1 ô thùng (R4)'];
 const OUT_HINT = ['hút / kẹp', 'vít / laser (R3)', 'DONE — báo xong trạm → PLC'];
@@ -49,6 +51,7 @@ export class TabInform {
     this.logBox = el('div', 'inf-log', '', root);
     this.logRows = [];
     for (let i = 0; i < LOG_ROWS; i++) this.logRows.push(el('div', 'inf-log-row mono', '', this.logBox));
+    this.varPanel = new VarPanel(root);
     el('h3', 'sec-title', 'Bảng vị trí P### (Base Frame)', root);
     this.posBox = el('div', 'pos-table', '', root);
 
@@ -87,8 +90,20 @@ export class TabInform {
       tx.title = raw;
       return row;
     });
+    this._buildPositions();
+    this._log = [];
+    this._logVer++;
+    this._curLine = -2;
+    if (this.visible) this._subscribe();
+  }
+
+  /** Dựng bảng P### (khi đổi robot, hoặc khi SET P### P### thêm / đổi điểm người dùng). */
+  _buildPositions() {
+    const y = this.yrc;
+    this._posVer = y.posVersion;
     this.posBox.replaceChildren();
     this.posRows = new Map();
+    this._curPos = null;
     const head = el('div', 'pos-row pos-head', '', this.posBox);
     ['P###', 'Tên', 'X', 'Y', 'Z', 'Rz'].forEach((t) => el('span', '', t, head));
     for (const p of y.positions.values()) {
@@ -96,11 +111,6 @@ export class TabInform {
       [p.id, p.name, p.x.toFixed(1), p.y.toFixed(1), p.z.toFixed(1), p.rz.toFixed(1)].forEach((t) => el('span', '', t, r));
       this.posRows.set(p.id, r);
     }
-    this._log = [];
-    this._logVer++;
-    this._curLine = -2;
-    this._curPos = null;
-    if (this.visible) this._subscribe();
   }
 
   _subscribe() {
@@ -135,10 +145,19 @@ export class TabInform {
     setText(this.jobText, `JOB:${y.interp.currentJob || '—'}`);
     setText(this.statusChip, y.status);
     setOn(this.statusChip, 'good', y.status === 'RUNNING' || y.status === 'TIMER');
-    setOn(this.statusChip, 'warn', y.status === 'WAITING' || y.status === 'HOLD');
+    setOn(this.statusChip, 'warn', y.status === 'WAITING' || y.status === 'HOLD' || y.status === 'PAUSED');
     setOn(this.statusChip, 'bad', y.status === 'ERROR');
     const node = this.opByLine.get(cur);
-    setText(this.lineText, cur >= 0 ? `dòng ${pad4(cur)}${node && y.status === 'WAITING' ? ` · chờ: ${node.raw}` : ''}` : '');
+    let note = node && y.status === 'WAITING' ? ` · chờ: ${node.raw}` : '';
+    if (y.status === 'ERROR' && y.interp.errorCode) note = ` · ${y.interp.errorCode}`;
+    setText(this.lineText, cur >= 0 ? `dòng ${pad4(cur)}${note}` : '');
+    const tip = y.status === 'ERROR' ? y.fault || y.interp.error || '' : '';
+    if (this.lineText.title !== tip) this.lineText.title = tip;
+    this.varPanel.update(y);
+    if (y.posVersion !== this._posVer) {
+      this._buildPositions();
+      this._curLine = -2;                  // tô lại dòng và điểm hiện hành trên bảng vừa dựng
+    }
 
     for (let n = 1; n <= IO_N; n++) {
       setOn(this.ioIn[n - 1], 'on', y.in[n]);

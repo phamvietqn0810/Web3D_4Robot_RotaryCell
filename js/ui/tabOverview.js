@@ -22,8 +22,9 @@ export function computeCounters(model, plc) {
   const n = Math.min(times.length, CYCLE_AVG_N);
   let sum = 0;
   for (let i = times.length - n; i < times.length; i++) sum += times[i];
+  const total = st.spawned - st.discarded;     // vật bị dọn khi chạy thử / thả sai chỗ không còn trong dây chuyền
   return {
-    total: st.spawned, ok, ng, wip: st.spawned - ok - ng, cartons: st.cartonsShipped,
+    total, ok, ng, wip: total - ok - ng, cartons: st.cartonsShipped,
     ngRate: ok + ng > 0 ? (ng / (ok + ng)) * 100 : 0,
     cycles: plc.cycles, cycleLast: n ? times[times.length - 1] : 0, cycleAvg: n ? sum / n : 0,
   };

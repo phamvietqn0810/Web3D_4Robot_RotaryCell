@@ -98,13 +98,22 @@ export class TabJog {
     setText(this.title, `${y.cfg.name} · ${y.cfg.type} · ${y.cfg.tool}`);
     this.jointBox.replaceChildren();
     this.rows = y.q.map((_, i) => this._buildRow(i));
+    this._buildPosOptions();
+    this._warn = '';
+    this._lastMsg = null;
+  }
+
+  /** Danh sách "Tới P###" — dựng lại khi đổi robot hoặc bảng điểm đổi (dạy / xoá điểm trên Pendant). */
+  _buildPosOptions() {
+    const y = this.yrc;
+    const chosen = this.posSel.value;
+    this._posVer = y.posVersion;
     this.posSel.replaceChildren();
     for (const p of y.positions.values()) {
       const o = el('option', '', `${p.id} · ${p.name}`, this.posSel);
       o.value = p.id;
     }
-    this._warn = '';
-    this._lastMsg = null;
+    if (y.positions.has(chosen)) this.posSel.value = chosen;
   }
 
   _buildRow(i) {
@@ -195,6 +204,7 @@ export class TabJog {
 
   update() {
     const y = this.yrc;
+    if (y.posVersion !== this._posVer) this._buildPosOptions();
     const gate = this._gate();
     const locked = gate !== '';
     setText(this.lock, locked ? `🔒 Jog bị khoá: ${gate}` : '');
@@ -204,10 +214,11 @@ export class TabJog {
     setOn(this.warn, 'show', msg !== '');
 
     this.stepBtns.forEach((b, i) => setOn(b, 'active', STEPS[i] === this.step));
-    const servoOk = !this.sim.plc.running;
+    const { plc } = this.sim;
     setText(this.servoBtn, y.servoOn ? 'SERVO ON' : 'SERVO OFF');
     setOn(this.servoBtn, 'on', y.servoOn);
-    setDisabled(this.servoBtn, !servoOk, 'Không đổi servo khi hệ đang RUN');
+    setDisabled(this.servoBtn, plc.running || !plc.remote,
+      plc.running ? 'Không đổi servo khi hệ đang RUN' : 'Pendant đang giữ quyền (TEACH/PLAY)');
     setDisabled(this.homeBtn, locked, gate);
     setDisabled(this.gotoBtn, locked, gate);
     setDisabled(this.posSel, locked, gate);

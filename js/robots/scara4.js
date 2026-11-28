@@ -2,7 +2,7 @@
 //   x = L1·cos J1 + L2·cos(J1+J2) · y = L1·sin J1 + L2·sin(J1+J2) · z_TCP = armPlaneH − toolLength − J3
 // Chuỗi nhóm: j1 (xoay Z) → j2 (xoay Z, tại L1) → j4 (xoay Z, tại L2) → carriage (tịnh tiến Z = armPlaneH − J3) → tool.
 import * as THREE from 'three';
-import { RobotBase, getMat, makeCylinderZ, makeBox } from './robotBase.js';
+import { RobotBase, getMat, makeCylinderZ, makeBox, meshesUnder } from './robotBase.js';
 
 // Cao độ các lớp (m, so với mặt làm việc). Link 2 nằm TRÊN link 1; đáy link 2 = armPlaneH.
 const BASE_H = 0.03;
@@ -70,6 +70,15 @@ export class Scara4 extends RobotBase {
     // Khung tool: +Z_tool hướng xuống (−Z_zup) ⇒ xoay π quanh X.
     this.toolMount.rotation.x = Math.PI;
     this.carriage.add(this.toolMount);
+  }
+
+  _jointLinks() {
+    return [
+      meshesUnder(this.j1, [this.j2]),                       // khâu 1
+      meshesUnder(this.j2, [this.j4]),                       // khâu 2 + vỏ quill
+      meshesUnder(this.carriage, [this.toolMount]),          // J3: trục quill tịnh tiến
+      meshesUnder(this.toolMount, [this.tcpObject]),         // J4: đầu hút xoay
+    ];
   }
 
   _apply(q) {

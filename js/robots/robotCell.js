@@ -45,6 +45,11 @@ export class RobotCell {
     }
   }
 
+  /** Tô sáng theo trạng thái UI `{robot, joint}` (robot = null ⇒ bỏ tô). Rẻ khi không đổi. */
+  applyHighlight(h) {
+    for (const id of ROBOT_IDS) this.robots[id].highlightJoint(h.robot === id ? h.joint : 0);
+  }
+
   setMarkersVisible(v) {
     for (const id of ROBOT_IDS) this.robots[id].setMarkerVisible(v);
   }

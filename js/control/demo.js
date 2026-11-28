@@ -26,7 +26,7 @@ export class AutoDemo {
 
   /** Gọi mỗi bước mô phỏng TRƯỚC vòng quét PLC. */
   update(dt) {
-    if (!this.enabled) return;
+    if (!this.enabled || !this.plc.remote) return;   // Pendant đang TEACH/PLAY: không tự nhấn nút
     this._cool -= dt;
     if (this._cool > 0) return;
     this._cool = RETRY_PERIOD;
@@ -52,7 +52,7 @@ export class ManualJobs {
 
   /** @returns {boolean} false nếu bị từ chối (PLC đang chạy/E-Stop hoặc robot đang bận) */
   run(id) {
-    if (this.plc.state !== PLC_STATE.IDLE || this.plc.frozen || this._active.has(id)) return false;
+    if (this.plc.state !== PLC_STATE.IDLE || this.plc.frozen || !this.plc.remote || this._active.has(id)) return false;
     const y = this.yrcs[id];
     if (!y.isHome()) return false;
     switch (id) {

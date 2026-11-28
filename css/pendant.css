@@ -1,0 +1,168 @@
+/* Cửa sổ Teach Pendant ảo nổi trên vùng canvas (~720 px) */
+.pendant {
+  position: absolute; left: 12px; top: 56px; z-index: 20;
+  width: 720px; max-width: calc(100% - 8px); max-height: calc(100% - 62px);
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg-1); border: 2px solid #4a5a6c; border-radius: 8px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+  user-select: none; outline: none;
+}
+.pendant, .pendant * { box-sizing: border-box; }
+.pendant[hidden] { display: none; }
+.pendant:focus-within, .pendant:focus { border-color: var(--accent); }
+/* 🔒 Giữ Enable đang khoá: viền vàng nhấp nháy */
+.pendant.latched { border-color: var(--warn); animation: pd-latch-blink 0.9s steps(2, start) infinite; }
+@keyframes pd-latch-blink { to { border-color: #5c4108; } }
+
+.pd-title { display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: var(--bg-2); border-bottom: 1px solid var(--line); cursor: move; touch-action: none; }
+.pd-brand { flex: 1 1 auto; font-weight: 600; font-size: 12px; letter-spacing: 0.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-robots { display: flex; gap: 3px; }
+.pd-robot, .pd-close, .pd-menubtn, .pd-iotab, .pd-informitem, .pd-key, .pd-otbtn {
+  font: 600 11px var(--font-ui); color: var(--text); background: var(--bg-2);
+  border: 1px solid var(--line); border-radius: 3px; cursor: pointer;
+}
+.pd-robot { padding: 2px 10px; }
+.pd-robot.active, .pd-menubtn.active, .pd-iotab.active { color: var(--bg-0); background: var(--accent); border-color: var(--accent); }
+.pd-close { width: 24px; height: 22px; font-size: 15px; line-height: 1; padding: 0; }
+.pd-close:hover { background: #8f1d20; border-color: var(--alarm); color: #fff; }
+
+/* Thanh trạng thái (theo Bảng 3 Bài 1) */
+.pd-status { display: grid; grid-template-columns: 1.15fr 0.9fr 1.2fr 0.8fr 0.75fr 1fr; gap: 1px; background: var(--line); border-bottom: 1px solid var(--line); }
+.pd-stat { display: flex; flex-direction: column; gap: 1px; padding: 2px 6px; background: var(--bg-0); min-width: 0; }
+.pd-statlabel { font-size: 9px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.06em; white-space: nowrap; }
+.pd-statvalue { font-size: 12px; font-weight: 700; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-statvalue.good { color: var(--run); }
+.pd-statvalue.bad { color: var(--alarm); }
+.pd-statvalue[data-value="TEACH"] { color: var(--warn); }
+
+.pd-body { display: grid; grid-template-columns: minmax(0, 1fr) 304px; min-height: 0; flex: 1 1 auto; overflow: auto; }
+.pd-left { display: flex; flex-direction: column; min-width: 0; padding: 6px 8px; border-right: 1px solid var(--line); }
+.pd-right { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; }
+
+/* Màn hình */
+.pd-pos { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 6px; padding: 4px 6px; background: var(--bg-0); border: 1px solid var(--line); border-radius: 3px; font-size: 11px; }
+.pd-postitle { grid-column: 1 / -1; font-size: 9px; color: var(--text-dim); letter-spacing: 0.08em; }
+.pd-joint { white-space: nowrap; min-height: 15px; }
+.pd-posline { grid-column: 1 / -1; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.pd-menu { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; margin: 6px 0 4px; }
+.pd-menubtn { padding: 5px 0; }
+.pd-screen { flex: 1 1 auto; min-height: 262px; position: relative; }
+.pd-view { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 3px; overflow: auto; }
+.pd-view[hidden] { display: none; }
+.pd-viewtitle { font-size: 10px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid var(--line); padding-bottom: 2px; }
+.pd-viewnote { font-size: 11px; line-height: 1.4; }
+.pd-viewnote.good { color: var(--run); }
+.pd-list { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--bg-0); border: 1px solid var(--line); border-radius: 3px; font-size: 11px; line-height: 1.5; }
+.pd-jobline { display: flex; gap: 8px; padding: 0 6px; white-space: pre; border-left: 3px solid transparent; }
+.pd-addr { color: var(--text-dim); flex: none; }
+.pd-inst { overflow: hidden; text-overflow: ellipsis; }
+.pd-jobline.cur { background: rgba(0, 194, 209, 0.2); border-left-color: var(--accent); }
+.pd-prow { display: grid; grid-template-columns: 34px minmax(0, 1.5fr) 1fr 1fr 0.8fr 0.8fr; gap: 4px; padding: 0 5px; font-size: 10.5px; }
+.pd-prow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-phead { color: var(--text-dim); }
+.pd-io { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pd-iorow { display: flex; align-items: center; gap: 5px; min-height: 25px; font-size: 11px; }
+.pd-ioname { width: 40px; flex: none; }
+.pd-iodesc { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.pd-iorow.on .led { background: var(--run); box-shadow: 0 0 6px var(--run); }
+.pd-otbtn { width: 54px; flex: none; padding: 3px 0; font-family: var(--font-mono); }
+.pd-otbtn.on { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+.pd-otstate { width: 24px; flex: none; font-size: 10px; }
+.pd-framerow { display: flex; align-items: center; gap: 6px; }
+.pd-framerow .pd-key { width: 62px; flex: none; padding: 3px 0; }
+.pd-framevalue { font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* Vùng phím */
+.pd-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; background: var(--bg-0); border: 1px solid var(--line); border-radius: 4px; }
+.pd-mode { padding: 5px 0; }
+.pd-mode.active { color: var(--bg-0); background: var(--warn); border-color: var(--warn); }
+.pd-row { display: flex; align-items: center; gap: 4px; }
+.pd-key { padding: 5px 8px; touch-action: none; }
+.pd-key:hover:not(.locked), .pd-otbtn:hover:not(.locked), .pd-robot:hover, .pd-menubtn:hover { border-color: var(--accent); }
+.pd-key.pressed { background: var(--info); border-color: var(--info); color: #fff; }
+.pd-key.locked, .pd-otbtn.locked { opacity: 0.45; cursor: not-allowed; }
+.pd-servo.ready { border-color: var(--run); animation: pd-ready-blink 0.9s steps(2, start) infinite; }
+.pd-servo.on { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+@keyframes pd-ready-blink { to { color: var(--run); } }
+.pd-lamp-text { font: 600 11px var(--font-mono); color: var(--text-dim); }
+.pd-lamp-text.on { color: var(--run); }
+.pd-enable { flex: 1 1 0; padding: 9px 0; background: #26323d; }
+.pd-latch { flex: 1 1 0; padding: 9px 0; }
+.pd-latch.latched { color: var(--bg-0); background: var(--warn); border-color: var(--warn); }
+.pd-positions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; }
+.pd-position { padding: 2px 0; text-align: center; font-size: 10px; color: var(--text-dim); background: var(--bg-0); border: 1px solid var(--line); border-radius: 3px; }
+.pd-position.cur { color: var(--text); border-color: var(--accent); font-weight: 700; }
+.pd-position.cur:nth-child(2) { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+.pd-position.cur:nth-child(3) { color: #fff; background: #8f1d20; border-color: var(--alarm); }
+.pd-hint { font-size: 10px; }
+.pd-speedrow .pd-key { flex: 1 1 auto; padding: 6px 2px; white-space: nowrap; }
+.pd-speedrow .pd-coord { flex-basis: 96px; color: var(--accent); }
+.pd-high.active { color: var(--bg-0); background: var(--warn); border-color: var(--warn); }
+.pd-axes { display: flex; flex-direction: column; gap: 3px; }
+.pd-axis { display: grid; grid-template-columns: 1fr 62px 1fr; gap: 4px; align-items: center; }
+.pd-axiskey { display: flex; align-items: center; justify-content: space-between; height: 28px; padding: 0 8px; font-size: 13px; }
+.pd-axisname { text-align: center; font-size: 11px; font-weight: 700; color: var(--accent); }
+.pd-kbd { font: 10px var(--font-mono); color: var(--text-dim); border: 1px solid var(--line); border-radius: 2px; padding: 0 3px; }
+.pd-locknote { font-size: 10px; line-height: 1.35; color: var(--warn); white-space: pre-line; }
+
+/* Màn JOB / VARIABLE / Bảng thử (Task 17) */
+.pd-input { min-width: 0; padding: 3px 6px; font-size: 11.5px; color: var(--text); background: var(--bg-0); border: 1px solid var(--line); border-radius: 3px; user-select: text; }
+.pd-input:focus { outline: none; border-color: var(--accent); }
+.pd-input.invalid { border-color: var(--alarm); background: rgba(255, 77, 79, 0.14); }
+.pd-key.armed { color: var(--bg-0); background: var(--warn); border-color: var(--warn); }
+.pd-jobbar .pd-key, .pd-newrow .pd-key, .pd-files .pd-key, .pd-editkeys .pd-key, .pd-supply .pd-key { padding: 4px 6px; white-space: nowrap; }
+.pd-jobsel { flex: 1 1 0; min-width: 0; padding: 2px 4px; font: 600 11px var(--font-mono); color: var(--accent); background: var(--bg-0); border: 1px solid var(--line); border-radius: 3px; }
+.pd-newrow[hidden] { display: none; }
+.pd-newname { flex: 1 1 auto; }
+.pd-jobwrap { position: relative; flex: 1 1 0; min-height: 64px; display: flex; flex-direction: column; }
+.pd-job .pd-jobline { cursor: pointer; }
+.pd-jobline.sel { outline: 1px solid var(--warn); outline-offset: -1px; }
+.pd-jobline.err { background: rgba(255, 77, 79, 0.22); border-left-color: var(--alarm); }
+.pd-jobline.err .pd-inst { color: #ff8a8c; }
+.pd-jobline.warned { background: rgba(255, 176, 32, 0.14); border-left-color: var(--warn); }
+.pd-addr:hover { color: var(--warn); }
+.pd-jobnote { flex: none; height: 15px; line-height: 15px; font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-dim); }
+.pd-jobnote[data-kind="error"] { color: var(--alarm); }
+.pd-jobnote[data-kind="warn"] { color: var(--warn); }
+.pd-buflabel { flex: none; font-size: 9px; letter-spacing: 0.08em; color: var(--text-dim); text-transform: uppercase; }
+.pd-buffer { flex: 1 1 auto; }
+.pd-editkeys .pd-key { flex: 1 1 auto; }
+.pd-files { gap: 3px; }
+.pd-files .pd-key { flex: 1 1 auto; font-size: 10.5px; }
+.pd-inform { position: absolute; inset: 0; z-index: 2; display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 4px; padding: 4px; background: var(--bg-1); border: 1px solid var(--accent); border-radius: 3px; }
+.pd-inform[hidden] { display: none; }
+.pd-informgroups { display: flex; flex-direction: column; gap: 3px; }
+.pd-informgroup.active { color: var(--bg-0); background: var(--accent); border-color: var(--accent); }
+.pd-informitems { overflow: auto; }
+.pd-informlist { display: flex; flex-direction: column; gap: 2px; }
+.pd-informlist[hidden] { display: none; }
+.pd-informlist .pd-informitem { text-align: left; padding: 2px 6px; font: 11px var(--font-mono); background: var(--bg-0); }
+.pd-informitem:hover { border-color: var(--accent); }
+
+.pd-vars .pd-prow { cursor: pointer; }
+.pd-vars .pd-prow.sel { background: rgba(255, 176, 32, 0.2); outline: 1px solid var(--warn); outline-offset: -1px; }
+.pd-vars .pd-prow.factory { color: var(--text-dim); }
+.pd-vars .pd-prow.factory.sel { color: var(--text); }
+.pd-ptag { font-size: 8.5px; padding: 0 2px; border: 1px solid var(--line); border-radius: 2px; }
+.pd-prow.user .pd-ptag { color: var(--accent); border-color: var(--accent); }
+.pd-pinput { width: 62px; flex: none; }
+.pd-selected { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; }
+.pd-selected[data-kind="user"] { color: var(--accent); }
+
+.pd-iotabs { display: flex; gap: 3px; }
+.pd-iotab { padding: 3px 8px; font-size: 10.5px; }
+.pd-iopane { display: flex; flex-direction: column; gap: 3px; }
+.pd-iopane[hidden] { display: none; }
+.pd-switches, .pd-supply, .pd-lamps { flex-wrap: wrap; }
+.pd-switch { flex: 1 1 40%; }
+.pd-switch.on { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+.pd-lamp { display: flex; align-items: center; gap: 4px; font-size: 11px; margin-right: 6px; }
+.pd-lamp.on .led { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+.pd-lamp.on { color: var(--warn); }
+.pd-check { display: flex; align-items: center; gap: 5px; font-size: 11px; cursor: pointer; }
+.pd-lessons { font-size: 11px; line-height: 1.35; }
+.pd-lesson { color: var(--warn); margin-bottom: 2px; }
+
+.pd-message { min-height: 24px; padding: 4px 10px; font-size: 12px; background: var(--bg-0); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-message[data-kind="warn"] { color: var(--warn); }
+.pd-message[data-kind="error"] { color: var(--alarm); }

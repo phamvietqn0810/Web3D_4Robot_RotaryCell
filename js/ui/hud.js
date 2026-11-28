@@ -45,8 +45,11 @@ export class Hud {
     setText(this.$udp, up === ROBOT_IDS.length ? `UDP ${up}/${ROBOT_IDS.length}` : `UDP TIMEOUT ${up}/${ROBOT_IDS.length}`);
     setOn(this.$udp, 'good', up === ROBOT_IDS.length);
     setOn(this.$udp, 'bad', up !== ROBOT_IDS.length);
-    setText(this.$auto, sim.demo.enabled ? 'AUTO DEMO' : (io.get('DI_04') ? 'AUTO' : 'MANUAL'));
-    setOn(this.$auto, 'good', sim.demo.enabled);
+    const teaching = !plc.remote;
+    setText(this.$auto, teaching ? `PENDANT ${sim.pendant.mode}`
+      : (sim.demo.enabled ? 'AUTO DEMO' : (io.get('DI_04') ? 'AUTO' : 'MANUAL')));
+    setOn(this.$auto, 'good', !teaching && sim.demo.enabled);
+    setOn(this.$auto, 'warn', teaching);
 
     const al = plc.alarms;
     const last = al.length ? al[al.length - 1] : null;

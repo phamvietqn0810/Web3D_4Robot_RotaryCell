@@ -51,7 +51,8 @@ Web3D_4Robot_RotaryCell/
 ├─ css/
 │  ├─ theme.css               # biến màu, font, kích thước (Industrial Dark SCADA)
 │  ├─ layout.css              # lưới trang: header / viewport 3D / panel phải / status bar
-│  └─ components.css          # nút, LED, tab, bảng, slider, log
+│  ├─ components.css          # nút, LED, tab, bảng, slider, log
+│  └─ pendant.css             # (GĐ2) cửa sổ Teach Pendant nổi
 ├─ js/
 │  ├─ main.js                 # khởi tạo + vòng lặp; KHÔNG chứa logic nghiệp vụ
 │  ├─ config.js               # ★ NGUỒN SỰ THẬT: toạ độ, kích thước, spec robot, I/O map, timing
@@ -59,17 +60,31 @@ Web3D_4Robot_RotaryCell/
 │  ├─ scene/                  # CHỈ dựng/cập nhật mesh Three.js (View)
 │  │   sceneManager.js  cameras.js  lights.js  floorDeck.js  rotaryTable.js
 │  │   infeedConveyor.js  outfeedConveyor.js  fixtures.js  products.js  zoneOverlay.js
+│  │   ghostRobot.js  pathPreview.js          # (GĐ2, Task 18) robot "bóng" + quỹ đạo xem trước
 │  ├─ robots/                 # mesh + khớp của từng robot (View của robot)
 │  │   robotBase.js  scara4.js  robot6dof.js  tools/{vacuumHead,gripper2f,screwLaserHead,suctionPad}.js
 │  ├─ kinematics/             # TOÁN THUẦN, không import THREE (trừ khi bắt buộc), test được trong Node/trình duyệt
 │  │   scaraKin.js  sixDofKin.js  trajectory.js  limits.js
+│  │   frames.js                              # (GĐ2, Task 16) User Frame (ORG/XX/XY) & Tool Frame
+│  │   dh.js                                  # (GĐ2, Task 13) bảng DH + bán kính tầm với
 │  ├─ control/                # Model + logic điều khiển (không đụng mesh)
 │  │   plc.js (MP3300)  ioMap.js  interlocks.js  yrc.js (bộ điều khiển robot)
 │  │   inform/{parser.js, interpreter.js, programs/r1.js … r4.js, positions.js}
+│  │   inform/{variables.js (GĐ2, Task 15: B/I/D), conditions.js (Task 15: điều kiện dùng chung), jbi.js (GĐ2, Task 14: xuất/nạp .JBI)}
+│  │   teach/{pendantModel.js (Task 16), teachStore.js, sampleJobs.js, sandbox.js (Task 17)}   # (GĐ2)
+│  │   teach/{enableSwitch.js, jogController.js, manualJog.js, userFrames.js, pendantDisplay.js}  # (Task 16, tách khỏi pendantModel)
+│  │   teach/{teaching.js, pointEditor.js, jobEditor.js, informList.js, jobSyntax.js, pointCheck.js, teachData.js, jobFiles.js}  # (Task 17: dạy điểm, soạn job, tệp)
 │  │   udpMock.js (HSES 10040)  cellModel.js (trạng thái vật lý của sản phẩm)  zoneGuard.js  demo.js
 │  └─ ui/                     # DOM/SCADA (không đụng logic)
 │      hud.js  controlBar.js  cameraBar.js  tabs.js  tabOverview.js  tabJog.js  tabInform.js  udpMonitor.js
+│      panelToggle.js                          # thu gọn / mở rộng panel SCADA
+│      tabTheory.js  kinDiagram.js  workspaceMap.js  svg.js      # (GĐ2, Task 13) tab Nguyên lý
+│      docs/{robotDocs.js, fkExplain.js, motominiRef.js}         #   chữ · FK/IK thay số · số liệu máy thật để đối chiếu
+│      tabSource.js  codeView.js (< 120 dòng)  sourceManifest.js # (GĐ2, Task 14) trình xem mã nguồn
+│      pendant/{pendant.js, …}                                   # (GĐ2, Task 16–18) Teach Pendant ảo (jobScreen, variableScreen, trialScreen…)
+│      files.js                               # (GĐ2, Task 17) tải tệp / đọc tệp người dùng chọn
 └─ tests/                     # trang HTML tự chạy test (không build): harness.js, coords.html, kin.html, layout.html, plc.html …
+                              # (GĐ2) theory, source, inform2, frames, pendant, teach, play — tất cả nằm trong all.html
 ```
 
 ### 2.1 Luật phụ thuộc (một chiều, vi phạm = lỗi kiến trúc)
@@ -83,6 +98,7 @@ control  ──(sự kiện / state)──►  ui, scene, robots     (control KH
 - **Tách Model – View:** logic (PLC, YRC, INFORM, cellModel, kinematics) chạy được **không cần Three.js/DOM** (chế độ *headless*, dùng cho test). Mesh chỉ *đọc* trạng thái (góc khớp, vị trí sản phẩm, trạng thái băng tải) rồi vẽ.
 - `main.js` là nơi duy nhất nối các lớp lại với nhau.
 - Mỗi tệp ≤ ~400 dòng; mỗi class một trách nhiệm.
+- **(GĐ2)** `control/teach/` là Model thuần như phần còn lại của `control/`: lưu trữ được **tiêm vào** (adapter `localStorage` tạo trong `main.js`, bộ nhớ RAM khi test headless) — `control/` không gọi `localStorage`/`fetch`/DOM trực tiếp. `ui/docs/robotDocs.js` chỉ chứa chữ; mọi số liệu kỹ thuật hiển thị đọc từ `config.js`/`kinematics`. `ui/tabSource.js` được `fetch()` các tệp nguồn cùng origin (chỉ đọc, chỉ ở lớp UI).
 
 ---
 
@@ -291,7 +307,7 @@ Khe hở tối thiểu giữa các vùng: Z1–Z2 0.06 (theo X), Z2–Z3 0.08, Z
 
 ## 5. Quy tắc CHỐNG VA CHẠM & CHỐNG LỆCH VỊ TRÍ (bất khả xâm phạm)
 
-1. **Một nguồn tọa độ:** mọi vị trí trạm/đế/băng tải/điểm gắp lấy từ `config.js` qua hàm (`stationPoint('S2')`, `pickPoint('R1','P1')`…). **Cấm hard-code số tọa độ ở tệp khác** (kể cả trong chương trình INFORM: điểm dạy `P###` sinh từ `positions.js`, được dẫn xuất từ `config.js`).
+1. **Một nguồn tọa độ:** mọi vị trí trạm/đế/băng tải/điểm gắp lấy từ `config.js` qua hàm (`stationPoint('S2')`, `pickPoint('R1','P1')`…). **Cấm hard-code số tọa độ ở tệp khác** (kể cả trong chương trình INFORM: điểm dạy `P###` sinh từ `positions.js`, được dẫn xuất từ `config.js`). Ngoại lệ duy nhất: điểm người dùng P100–P199 do teaching tạo ra (GĐ2) — quy tắc ở §6.4.1.
 2. **Vùng TCP rời nhau (4.9):** mỗi robot chỉ được đưa TCP vào vùng của mình. `zoneGuard.js` kiểm mọi bước mô phỏng; vi phạm ⇒ báo động `ZONE VIOLATION`, E-Stop chốt, ghi log. Test headless phải đạt **0 vi phạm sau ≥ 100 chu kỳ**.
 3. **Tiếp cận/lùi thẳng đứng:** mọi gắp/đặt theo mẫu `MOVJ (trên điểm, Z_travel)` → `MOVL (xuống H_APP)` → `MOVL (xuống điểm)` → thao tác I/O → `MOVL (lên H_APP)` → `MOVL/MOVJ (Z_travel)`. Chỉ di chuyển ngang khi TCP ở `Z_travel`.
 4. **Cao độ lướt an toàn:** `Z_travel` ≥ chiều cao vật cao nhất trên đường đi + 40 mm. R4 mang sản phẩm qua thành thùng (đỉnh 0.85): đáy sản phẩm = `Z_travel(200) − 36 = 164 mm` ≫ 50 mm ✔.
@@ -354,6 +370,16 @@ STOP: kết thúc chu kỳ hiện tại rồi về IDLE.   E-STOP: đóng băng 
 - **Vị trí `P###`** lưu trong BF robot: `{ id, x, y, z (mm), rz (°) }`. `MOVJ` nội suy **không gian khớp** (mọi khớp tới đích cùng lúc, profile hình thang/S-curve); `MOVL` nội suy **đường thẳng TCP** với IK ở từng bước (R3 contour bắt buộc dùng `MOVL`).
 - Quỹ đạo: gia tốc/giảm tốc có giới hạn; không bao giờ nhảy khớp quá `maxJointStep` mỗi bước (assert).
 
+#### 6.4.1 Giai đoạn 2 — tập lệnh mở rộng & điểm dạy (Task 15–18, theo Bảng 4 Bài 1 `All_TN-Robot.pdf`)
+
+- **Lệnh thêm:** `PULSE OT#(n) T=s` · `WAIT IN#(n)=ON|OFF T=s` (hết giờ ⇒ chạy tiếp, cờ `$TIMEOUT`) · `DIN B### IN#(n)` · `SET/ADD/SUB/INC/DEC` trên `B###/I###/D###` (000–099 mỗi loại, mỗi robot) · `AND B### B###` / `OR B### B###` (ghi vào biến thứ nhất) · `SET P### P###` (đích chỉ được là P100–P199) · `IF (…) THEN / ELSEIF (…) THEN / ELSE / ENDIF` · `CALL JOB:X [IF …]` · `RET [IF …]` · `PAUSE [IF …]` · `SPEED VJ=` · `PL=0…8` · `MOVC P### V=` (cung qua 3 điểm) · `MOVL … UNTIL IN#(n)=ON`.
+- **Điều kiện** (`JUMP/CALL/RET/PAUSE … IF`, `IF/ELSEIF`): `IN#(n)=ON|OFF`, `$TIMEOUT=ON|OFF`, hoặc biến `B/I/D` so với hằng/biến cùng kiểu bằng `=`, `<>`, `<`, `>`. `IF … ENDIF` phải khớp lồng nhau lúc parse.
+- **Ngữ nghĩa:** `PULSE` không chặn · `SPEED VJ=` chỉ áp cho `MOVJ` không ghi `VJ=` · `MOVC` cần ≥ 3 lệnh liên tiếp (lệnh đầu đi thẳng tới điểm đầu cung) · `PL > 0` được bỏ qua kèm cảnh báo.
+- **Chống treo:** số lệnh không tốn thời gian chạy trong một bước `SIM_DT` ≤ `INFORM.MAX_INSTR_PER_STEP`; vượt ⇒ `ERROR` mã `LOOP_LIMIT` (kèm số dòng). `CALL` lồng ≤ `INFORM.CALL_DEPTH_MAX` (vượt ⇒ `STACK_OVERFLOW`). Lỗi thông dịch luôn có mã lỗi, không chỉ chuỗi.
+- **Hai lớp điểm (ngoại lệ có kiểm soát của §5.1):** **P001–P099** = điểm nhà máy, sinh từ `config.js` qua `positions.js`, **chỉ đọc**, job gốc `programs/rK.js` và chu trình PLC chỉ dùng lớp này. **P100–P199** = điểm người dùng dạy bằng Pendant, lưu ở `control/teach/teachStore.js` (không ghi vào `config.js`); mỗi điểm phải qua cùng kiểm tra như `validateLayout()` (IK, giới hạn khớp, vùng AABB, ≤ 85 % tầm). Job người dùng được *tham chiếu* P0xx nhưng không sửa được; job người dùng chỉ thay job gốc trong chu trình sau khi chạy headless khô ≥ 20 chu kỳ đạt (Task 18).
+- **I/O dành cho bài tập:** `IN#(5…8)` ↔ công tắc ảo **I4…I7**, `OT#(5…8)` ↔ đèn **Q4…Q7** (Control Panel Hình 14 Bài 1). `IN#(1…4)`/`OT#(1…3)` vẫn dành cho PLC/tool như §6.2.
+- **Tệp `.JBI`:** `inform/jbi.js` xuất/nạp job theo cấu trúc tệp YRC (`/JOB`, `//NAME`, `//POS`, `///NPOS`, `C00000=…`, `//INST`, `NOP … END`); bố cục là mô phỏng theo tinh thần tài liệu Yaskawa. Lệnh di chuyển trong tệp dùng vị trí cục bộ `C#####`; tên `P###` được giữ bằng các dòng chú thích `'PMAP C#####=P###` ngay sau `NOP` (tệp không có PMAP ⇒ cấp tên P100 trở đi).
+
 ### 6.5 Giao tiếp UDP YRC1000micro (mô phỏng)
 
 - Trình duyệt không mở được UDP thật ⇒ `udpMock.js` mô phỏng **máy chủ HSES cổng 10040** của từng robot (IP giả 192.168.255.1x). SCADA/PLC "gửi" gói yêu cầu và nhận phản hồi qua hàng đợi nội bộ có độ trễ giả (~5–20 ms).
@@ -367,9 +393,11 @@ STOP: kết thúc chu kỳ hiện tại rồi về IDLE.   E-STOP: đóng băng 
 - Theme **Industrial Dark SCADA**. Biến CSS trong `theme.css`:
   `--bg-0:#0b0f14; --bg-1:#11171e; --bg-2:#18212b; --line:#2a3744; --text:#cfd8e3; --text-dim:#7b8a9a; --run:#3ddc84; --warn:#ffb020; --alarm:#ff4d4f; --info:#3aa0ff; --accent:#00c2d1;`
   Font: `"Segoe UI", system-ui` cho nhãn; `Consolas, "Courier New", monospace` cho số liệu/INFORM. **Không dùng font/CDN ngoài Three.js.**
-- Bố cục: header 48 px (tên hệ thống, đồng hồ, trạng thái UDP/PLC) — vùng canvas 3D (chiếm phần còn lại, có thanh điều khiển nổi) — **panel SCADA bên phải 420 px** — status bar 28 px.
+- Bố cục: header 48 px (tên hệ thống, đồng hồ, trạng thái UDP/PLC) — vùng canvas 3D (chiếm phần còn lại, có thanh điều khiển nổi) — **panel SCADA bên phải 420 px** — status bar 28 px. Panel **thu gọn được** (nút gạt `❯`/`❮` ở mép trái panel, chip `SCADA` trên header): ẩn bằng CSS, không xoá node; vùng canvas lấp đầy và gọi resize camera/renderer.
 - Thanh điều khiển: `START`, `STOP`, `E-STOP` (đỏ, to), `RESET`, **`AUTO DEMO`** (bật/tắt), thanh trượt tốc độ **0.2×–3.0×**, 6 nút camera: `Overview`, `Robot 1`, `Robot 2`, `Robot 3`, `Robot 4`, `Top-Down` (chuyển camera mượt ~0.8 s).
 - Tab SCADA: **(1) Tổng quan** — đếm OK / NG / Thùng, tỷ lệ NG, thời gian chu kỳ, LED I/O (DI/DO) thời gian thực, đèn tháp, khối giám sát UDP; **(2) Điều khiển tay** — chọn robot, jog từng khớp (±, bước 1°/5°/giữ), nhập góc, hiển thị **FK** (X, Y, Z, Rz của TCP trong BF) và giới hạn khớp, chỉ cho jog khi hệ thống dừng; **(3) INFORM** — danh sách lệnh job đang chạy của robot được chọn, tô sáng dòng hiện hành, hiển thị bảng `P###`.
+- **(GĐ2) Tab thêm:** **(4) Nguyên lý** — chọn R1…R4: vai trò trạm, nguyên lý đầu công tác, bảng I/O, đối chiếu trục S/L/U/R/B/T ↔ J1…J6 và MotoMINI thật ↔ mô hình rút gọn, sơ đồ động học SVG, công thức FK/IK thay số sống, hình chiếu không gian làm việc, rê chuột vào khớp ⇒ tô sáng link 3D; **(5) Mã nguồn** — danh sách tệp theo robot, số dòng, tô màu tối giản (JS + INFORM), danh sách hàm, tìm kiếm, liên kết chéo INFORM → hàm hiện thực, nút tải `.JBI`.
+- **(GĐ2) Cửa sổ Teach Pendant** nổi trên vùng canvas (~720 px, kéo/đóng được, gắn 1 robot mỗi lần; **không** nằm trong panel 420 px): công tắc TEACH/PLAY/REMOTE, SERVO ON READY + Enable Switch (giữ `Shift` = nấc giữa; nút 🔒 Giữ Enable cho người chỉ dùng chuột, tự nhả), COORD JOINT/BASE/TOOL/USER, MANUAL SPEED INCH/LOW/MED/HIGH, phím trục, thanh trạng thái kiểu Bảng 3 Bài 1, Main menu JOB / VARIABLE / IN/OUT / ROBOT, màn soạn job (cột địa chỉ + dòng buffer + INFORM LIST, INSERT/MODIFY/DELETE + ENTER), FWD/BWD, INTERLOCK + TEST START, START/HOLD, bảng công tắc ảo I4…I7 / đèn Q4…Q7 và nút cấp vật chạy thử. TEACH/PLAY chỉ vào được khi PLC `IDLE`; cập nhật DOM theo cùng luật 10 Hz.
 - Cập nhật DOM **tối đa 10 Hz** (không cập nhật mỗi khung), dùng `textContent`/class toggle, không `innerHTML` trong vòng lặp.
 - Camera presets (Three, `position → target`; tinh chỉnh ở Task 2 nhưng giữ ý đồ): Overview `(0.9, 2.4, 3.2) → (−0.1, 0.85, 0.15)`; Robot 1 `(−1.4, 1.5, 0.9) → (−0.7, 0.9, −0.1)`; Robot 2 `(−0.8, 1.4, −1.3) → (0.1, 0.9, −0.5)`; Robot 3 `(1.7, 1.4, −0.7) → (0.5, 0.9, 0)`; Robot 4 `(1.4, 1.5, 1.9) → (0.3, 0.9, 0.9)`; Top-Down `(−0.15, 3.4, 0.22) → (−0.15, 0, 0.17)` (lệch z nhỏ để tránh suy biến cực của OrbitControls; `up` sao cho Bắc ở phía trên màn hình).
 

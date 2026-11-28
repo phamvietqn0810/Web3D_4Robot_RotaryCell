@@ -2,13 +2,14 @@
 // + I/O robot (IN#/OT#) + đầu công tác. Robot (View) chỉ đọc `q`; PLC chỉ giao tiếp qua IN#/OT# (CLAUDE.md §6.2).
 //   IN#(1) cho phép chạy chu trình · IN#(2) có việc · IN#(3) NG (R1) / bit0 ô thùng (R4) · IN#(4) bit1 ô thùng (R4)
 //   OT#(1) hút/kẹp · OT#(2) vít/laser · OT#(3) DONE (báo xong trạm → PLC)
-import { ROBOTS, WORK_Y, UDP, zoneOf } from '../config.js';
+import { ROBOTS, WORK_Y, UDP, INFORM, TEACH, zoneOf } from '../config.js';
 import { MM, DEG, clamp } from '../utils/math.js';
 import { getKin } from '../kinematics/robotKin.js';
 import { violation } from '../kinematics/limits.js';
-import { MoveJ, MoveL } from '../kinematics/trajectory.js';
+import { MoveJ, MoveL, MoveC } from '../kinematics/trajectory.js';
 import { parseProgram } from './inform/parser.js';
-import { Interpreter, STATUS } from './inform/interpreter.js';
+import { Interpreter, STATUS, ERR } from './inform/interpreter.js';
+import { Variables } from './inform/variables.js';
 import { buildPositions, positionToPose } from './inform/positions.js';
 import { PROGRAMS } from './inform/programs/index.js';
 import { ToolModel } from './toolModel.js';
@@ -27,6 +28,9 @@ export class YRC {
     this.kin = getKin(this.cfg);
     this.lim = this.kin.limits;
     this.positions = buildPositions(robotId);
+    this.posVersion = 0;                  // tăng khi bảng điểm đổi: SET P### P###, dạy / xoá điểm (UI dựng lại bảng)
+    this.onUserPoint = null;              // (id, {x,y,z,rz}) — job ghi điểm người dùng ⇒ kho dạy lưu lại
+    this.vars = new Variables();          // B / I / D của bộ điều khiển này
     this.programLines = program;
     this.parsed = parseProgram(program, { positions: this.positions });
     if (this.parsed.errors.length) {
@@ -65,8 +69,11 @@ export class YRC {
     this.interp = new Interpreter({ [robotId]: this.parsed }, {
       readIn: (n) => this.in[n],
       setOut: (n, on) => this._setOut(n, on),
-      startMove: (node) => this._startMove(node),
+      startMove: (node, vj) => this._startMove(node, vj),
       moveBusy: () => this._motion !== null,
+      stopMove: () => { this._motion = null; },
+      copyPosition: (dst, src) => this._copyPosition(dst, src),
+      vars: this.vars,
     });
   }
 
@@ -94,14 +101,37 @@ export class YRC {
     this.interp.resume();
   }
 
+  /** Chạy tiếp sau lệnh PAUSE trong job. */
+  unpause() {
+    return this.interp.unpause();
+  }
+
+  /** SET P### P###: chép toạ độ vào điểm người dùng (điểm nhà máy không bao giờ bị ghi đè). */
+  _copyPosition(dst, src) {
+    const from = this.positions.get(src);
+    const n = Number(dst.slice(1));
+    const [lo, hi] = TEACH.USER_P_RANGE;
+    if (!from || !(n >= lo && n <= hi)) return false;
+    this.positions.set(dst, { id: dst, name: `chép từ ${src}`, x: from.x, y: from.y, z: from.z, rz: from.rz });
+    this.posVersion++;
+    if (this.onUserPoint) this.onUserPoint(dst, { x: from.x, y: from.y, z: from.z, rz: from.rz });
+    return true;
+  }
+
   _setOut(n, on) {
     this.out[n] = on;
     if (n === 1 || n === 2) this.tool.setOutput(n, on);
   }
 
+  /** Ghi OT#(n) bằng tay (màn IN/OUT của Teach Pendant). */
+  setOutput(n, on) {
+    this._setOut(n, on);
+  }
+
   /** Tiến dt_sim (s): chuyển động → thông dịch → tool. */
   step(dt) {
-    if (this.held || !this.servoOn) return;
+    if (this.held) return;
+    if (!this.servoOn) { this.tool.update(dt); return; }   // mất servo: khớp và job đứng yên, đầu công tác (khí) vẫn chạy
     this._advanceMotion(dt);
     this._advanceJog(dt);
     this.interp.update(dt);
@@ -196,28 +226,47 @@ export class YRC {
     if (need <= 1) this._jog = null;
   }
 
-  _fail(msg) {
+  _fail(msg, code = ERR.MOVE_FAILED) {
     this.fault = `${this.id}: ${msg}`;
     this._motion = null;
-    this.interp.hold();                   // dừng hẳn; cần RESET/khởi động lại
+    this.interp.abort(code, msg);         // dừng hẳn; cần khởi động lại
   }
 
-  _startMove(node) {
+  _startMove(node, vj = node.vj) {
     if (this.fault) return false;
     const pos = this.positions.get(node.pos);
+    if (!pos) { this._fail(`không có vị trí ${node.pos}`, ERR.NO_POSITION); return false; }
     const pose = positionToPose(pos);
     if (node.op === 'MOVJ') {
       this._ik.q = this.q.slice();        // gợi ý = khớp hiện tại ⇒ nghiệm gần nhất, không quay thừa 360°
       const r = this.kin.ik(pose, this._ik);
       if (!r.ok) { this._fail(`IK ${r.error} tại ${node.pos}`); return false; }
-      const m = new MoveJ(this.q, r.q, this.lim, node.vj);
+      const m = new MoveJ(this.q, r.q, this.lim, vj);
       this._motion = { kind: 'J', m, t: 0, duration: m.duration };
-    } else {
-      const f = this.kin.fk(this.q, this._fk);
-      const a = { x: f.x, y: f.y, z: f.z, yaw: f.yaw };
-      const m = new MoveL(a, pose, node.v * MM, (p, o) => this.kin.ik(p, o), this.q);
-      this._motion = { kind: 'L', m, t: 0, duration: m.duration };
+      return true;
     }
+    if (node.arc) return this._startArc(node, pose);
+    // MOVL, và lệnh MOVC đầu nhóm (đi thẳng tới điểm đầu cung).
+    const m = new MoveL(this.getTcp(), pose, node.v * MM, (p, o) => this.kin.ik(p, o), this.q);
+    this._motion = { kind: 'L', m, t: 0, duration: m.duration };
+    return true;
+  }
+
+  /** Đoạn cung của MOVC: chỉ chạy khi TCP đang ở điểm đầu đoạn (chốt chặn, tránh nhảy khớp sang cung). */
+  _startArc(node, pose) {
+    const ids = [node.from, ...node.arc];
+    const missing = ids.find((id) => !this.positions.has(id));
+    if (missing) { this._fail(`không có vị trí ${missing}`, ERR.NO_POSITION); return false; }
+    const [from, ...arc] = ids.map((id) => positionToPose(this.positions.get(id)));
+    const f = this.kin.fk(this.q, this._fk);
+    if (Math.hypot(f.x - from.x, f.y - from.y, f.z - from.z) > INFORM.ARC_START_TOL) {
+      this._fail(`MOVC ${node.pos}: TCP không ở điểm đầu cung ${node.from}`);
+      return false;
+    }
+    from.yaw = f.yaw;
+    const m = new MoveC(from, pose, arc, node.v * MM, (p, o) => this.kin.ik(p, o), this.q, INFORM.ARC_MIN_GAP);
+    if (!m.valid) { this._fail(`MOVC: ${node.arc.join(', ')} trùng hoặc thẳng hàng, không dựng được cung`); return false; }
+    this._motion = { kind: 'L', m, t: 0, duration: m.duration };
     return true;
   }
 

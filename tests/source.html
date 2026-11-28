@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Trình xem mã nguồn + .JBI (Task 14)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fixture { opacity: 0; position: absolute; left: -9999px; top: 0; width: 420px; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+  <link rel="stylesheet" href="../css/theme.css">
+  <link rel="stylesheet" href="../css/components.css">
+</head>
+<body style="overflow:auto">
+  <h3>Task 14 — Trình xem mã nguồn theo robot, liên kết chéo INFORM, xuất/nạp .JBI</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fixture"></div>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, assertThrows, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { PROGRAMS } from '../js/control/inform/programs/index.js';
+    import { buildPositions } from '../js/control/inform/positions.js';
+    import { parseProgram } from '../js/control/inform/parser.js';
+    import { exportJbi, importJbi } from '../js/control/inform/jbi.js';
+    import { sourceManifest, sourceEntries, sourceUrl, XREF } from '../js/ui/sourceManifest.js';
+    import { CodeView, tokenize, JS_KEYWORDS, INFORM_KEYWORDS } from '../js/ui/codeView.js';
+    import { Tabs } from '../js/ui/tabs.js';
+    import { TabSource, extractSymbols, findMatches, loadSource, buildJbiFile, downloadText } from '../js/ui/tabSource.js';
+
+    const IDS = C.ROBOT_IDS;
+    const fx = document.getElementById('fixture');
+
+    function make(deps) {
+      fx.replaceChildren();
+      const bar = document.createElement('nav');
+      const views = document.createElement('div');
+      fx.append(bar, views);
+      const sim = new Sim();
+      const tabs = new Tabs(bar, views);
+      const tab = tabs.add({ id: 'source', label: '5', create: (v) => new TabSource(v, sim, deps) });
+      return { sim, tabs, tab, root: views };
+    }
+    const raw = async (path) => (await fetch(sourceUrl(path), { cache: 'no-store' })).text();
+    const norm = (s) => s.replace(/\r\n/g, '\n').replace(/\n$/, '');
+    const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+    const curText = (tab) => tab.view.rows[tab.view.current].children[1].textContent;
+
+    section('Danh mục & đọc tệp');
+    test('Danh mục đủ 4 robot, gồm tệp bắt buộc đúng loại (kin / mesh / đầu công tác)', () => {
+      const need = {
+        R1: ['programs/r1.js', 'scaraKin.js', 'trajectory.js', 'scara4.js', 'vacuumHead.js', 'toolModel.js', 'yrc.js'],
+        R2: ['programs/r2.js', 'sixDofKin.js', 'trajectory.js', 'robot6dof.js', 'gripper2f.js', 'toolModel.js', 'yrc.js'],
+        R3: ['programs/r3.js', 'sixDofKin.js', 'trajectory.js', 'robot6dof.js', 'screwLaserHead.js', 'toolModel.js', 'yrc.js'],
+        R4: ['programs/r4.js', 'sixDofKin.js', 'trajectory.js', 'robot6dof.js', 'suctionPad.js', 'toolModel.js', 'yrc.js'],
+      };
+      for (const id of IDS) {
+        const paths = sourceEntries(id).map((f) => f.path);
+        for (const n of need[id]) assertTrue(paths.some((p) => p.endsWith(n)), `${id} thiếu ${n}`);
+        assertEq(new Set(sourceEntries(id).map((f) => f.key)).size, paths.length, `${id} khoá trùng`);
+        assertTrue(sourceManifest(id).length >= 4);
+      }
+    });
+    test('Mỗi robot mở được MỌI tệp; nội dung hiển thị = tệp gốc (độ dài + SHA-256)', async () => {
+      const u = make();
+      let n = 0;
+      for (const id of IDS) {
+        await u.tab.select(id);
+        for (const f of sourceEntries(id)) {
+          assertTrue(await u.tab.open(f.key), `${id} ${f.path}: ${u.tab.errorBox.textContent}`);
+          const shown = u.tab.view.text();
+          let expected;
+          if (f.key === 'job') expected = PROGRAMS[id].join('\n');
+          else if (f.key === 'jbi') expected = norm(buildJbiFile(u.sim.yrcs[id]).text);
+          else expected = norm(await raw(f.path));
+          assertEq(shown.length, expected.length, `${id} ${f.path} độ dài`);
+          assertEq(await sha(shown), await sha(expected), `${id} ${f.path} hash`);
+          assertEq(u.tab.view.rows.length, expected.split('\n').length, `${id} ${f.path} số dòng`);
+          n++;
+        }
+      }
+      assertTrue(n >= 4 * 14, `chỉ mở ${n}`);
+    });
+    test('file:// ⇒ thông báo rõ, không gọi fetch, không ném', async () => {
+      let called = 0;
+      const r = await loadSource('control/yrc.js', { protocol: 'file:', fetchFn: () => { called++; throw new Error('x'); } });
+      assertEq(r.ok, false);
+      assertEq(called, 0);
+      assertTrue(/file:\/\//.test(r.error) && /Live Server/.test(r.error), r.error);
+    });
+    test('404 và lỗi mạng ⇒ lỗi đọc được (fetch giả lập), không ném', async () => {
+      const a = await loadSource('khong/co.js', { fetchFn: async () => ({ ok: false, status: 404 }) });
+      assertEq(a.ok, false);
+      assertTrue(a.error.includes('404') && a.error.includes('khong/co.js'), a.error);
+      const b = await loadSource('control/yrc.js', { fetchFn: async () => { throw new TypeError('Failed to fetch'); } });
+      assertEq(b.ok, false);
+      assertTrue(b.error.includes('Failed to fetch'), b.error);
+    });
+    test('Tab: tệp lỗi ⇒ hiện cảnh báo trong trang, khung mã rỗng; mở tệp khác thì hết lỗi', async () => {
+      const u = make({ loader: async (p) => (p === 'control/yrc.js' ? { ok: false, error: 'Không đọc được tệp js/control/yrc.js (HTTP 404).' } : loadSource(p)) });
+      await u.tab.open('control/yrc.js');
+      assertTrue(u.tab.errorBox.classList.contains('show'));
+      assertTrue(u.tab.errorBox.textContent.includes('404'));
+      assertEq(u.tab.view.rows.length, 0);
+      assertTrue(await u.tab.open('kinematics/limits.js'));
+      assertTrue(!u.tab.errorBox.classList.contains('show'));
+      assertEq(await u.tab.open('khong-co-trong-danh-muc'), false);
+      assertTrue(u.tab.errorBox.classList.contains('show'));
+    });
+    test('Chọn tệp liên tiếp: kết quả đến muộn của yêu cầu cũ bị bỏ', async () => {
+      let release;
+      const gate = new Promise((r) => { release = r; });
+      const u = make({ loader: async (p) => {
+        if (p === 'control/yrc.js') { await gate; return { ok: true, text: 'CU' }; }
+        return { ok: true, text: 'MOI' };
+      } });
+      const slow = u.tab.open('control/yrc.js');
+      await u.tab.open('kinematics/limits.js');
+      release();
+      assertEq(await slow, false);
+      assertEq(u.tab.view.text(), 'MOI');
+      assertEq(u.tab.fileSel.value, 'kinematics/limits.js');
+    });
+
+    section('codeView.js');
+    test('codeView.js < 120 dòng', async () => {
+      const lines = norm(await raw('ui/codeView.js')).split('\n').length;
+      assertTrue(lines < 120, `${lines} dòng`);
+    });
+    const kinds = (line, lang) => tokenize(line, lang).filter((t) => t.type).map((t) => `${t.type}:${t.text}`).join(' | ');
+    test('JS: đúng 4 loại token (chú thích, chuỗi, số, từ khoá), không tô số trong tên', () => {
+      assertEq(kinds("const x1 = 'a//b' + 2.5; // ghi chú 7", 'js'), "kw:const | str:'a//b' | num:2.5 | com:// ghi chú 7");
+      assertEq(kinds('  /** tài liệu 3 */', 'js'), 'com:  /** tài liệu 3 */');
+      assertEq(kinds('   * @param {number} v', 'js'), 'com:   * @param {number} v');
+      assertEq(kinds('  return `J${i}` + "return 1";', 'js'), 'kw:return | str:`J${i}` | str:"return 1"');
+      assertEq(kinds('  "\'--- hut than tai P1",', 'js'), 'str:"\'--- hut than tai P1"');
+      assertEq(kinds('const q1 = J2 * P010;', 'js'), 'kw:const');
+    });
+    test('INFORM: từ khoá, số, chú thích; P###/C##### không bị tách', () => {
+      assertEq(kinds('MOVL P010 V=300.0', 'inform'), 'kw:MOVL | kw:V | num:300.0');
+      assertEq(kinds('WAIT IN#(1)=ON', 'inform'), 'kw:WAIT | kw:IN | num:1 | kw:ON');
+      assertEq(kinds("'--- chon o thung 2", 'inform'), "com:'--- chon o thung 2");
+      assertEq(kinds('JUMP *NG IF IN#(3)=ON', 'inform'), 'kw:JUMP | kw:IF | kw:IN | num:3 | kw:ON');
+      assertTrue(INFORM_KEYWORDS.includes('MOVC') && JS_KEYWORDS.includes('class'));
+    });
+    test('Tách token không làm mất ký tự (mọi dòng của tệp JS mẫu + job R4)', async () => {
+      const samples = [[await raw('control/yrc.js'), 'js'], [PROGRAMS.R4.join('\n'), 'inform']];
+      for (const [text, lang] of samples) {
+        for (const line of norm(text).split('\n')) assertEq(tokenize(line, lang).map((t) => t.text).join(''), line);
+      }
+      const view = new CodeView(document.createElement('div'));
+      view.show(norm(samples[0][0]));
+      for (const t of ['com', 'str', 'num', 'kw']) assertTrue(view.root.querySelector(`.tk-${t}`) !== null, `thiếu .tk-${t}`);
+    });
+    test('Dựng tệp 400 dòng ≤ 100 ms', () => {
+      fx.replaceChildren();
+      const text = Array.from({ length: 400 }, (_, i) => `  const v${i} = fn(${i}.5, 'chuoi ${i}', this.x); // dòng ${i}`).join('\n');
+      const view = new CodeView(fx);
+      const t0 = performance.now();
+      view.show(text);
+      view.goTo(399);
+      void view.root.offsetHeight;
+      const dt = performance.now() - t0;
+      assertEq(view.rows.length, 400);
+      assertTrue(dt <= 100, `${dt.toFixed(1)} ms`);
+    });
+
+    section('Danh sách hàm · tìm kiếm · liên kết chéo');
+    test('extractSymbols: lớp, phương thức, hàm; không nhận if/for; nhãn INFORM', async () => {
+      const t = extractSymbols(norm(await raw('kinematics/trajectory.js')));
+      const names = t.map((s) => s.name);
+      for (const n of ['TrapezoidProfile', 'MoveJ', 'MoveL', 'sample', 'sampleQ']) assertTrue(names.includes(n), `thiếu ${n}`);
+      assertTrue(!names.includes('if') && !names.includes('for'));
+      const demo = extractSymbols('export function a(x) {\n  if (x) {\n  }\n}\nconst b = (y) => y;\nclass C {\n  get d() {\n  }\n}');
+      assertEq(demo.map((s) => `${s.name}@${s.line}`).join(), 'a@0,b@4,C@5,d@6');
+      assertEq(extractSymbols(PROGRAMS.R1.join('\n'), 'inform').map((s) => s.name).join(), '*TOP,*NG,*HOME,*SKIP');
+    });
+    test('Mọi đích XREF tồn tại trong tệp đích', async () => {
+      for (const [op, t] of Object.entries(XREF)) {
+        assertTrue(extractSymbols(norm(await raw(t.path))).some((s) => s.name === t.symbol), `${op} → ${t.symbol}`);
+      }
+    });
+    test('Job INFORM: nút ↗ đúng ở các dòng MOVJ/MOVL/DOUT (4 robot), dòng khác không có', async () => {
+      const u = make();
+      for (const id of IDS) {
+        await u.tab.select(id);
+        await u.tab.open('job');
+        PROGRAMS[id].forEach((line, i) => {
+          const op = line.trim().split(/\s+/)[0];
+          const b = u.tab.view.rows[i].querySelector('[data-xref]');
+          if (['MOVJ', 'MOVL', 'DOUT'].includes(op)) assertEq(b && b.dataset.xref, op, `${id}:${i}`);
+          else assertEq(b, null, `${id}:${i} thừa nút`);
+        });
+        assertEq(u.tab.view.rows[0].querySelector('.src-ln').textContent, '0000');
+      }
+    });
+    test('Bấm ↗ mở đúng hàm: MOVL → class MoveL, MOVJ → class MoveJ, DOUT → _setOut; Quay lại về job', async () => {
+      const u = make();
+      await u.tab.select('R2');
+      const expect = { MOVL: /^export class MoveL\b/, MOVJ: /^export class MoveJ\b/, DOUT: /^\s+_setOut\(n, on\)/ };
+      for (const [op, re] of Object.entries(expect)) {
+        await u.tab.open('job');
+        assertTrue(u.tab.view.root.querySelector(`[data-xref="${op}"]`) !== null, `không có nút ${op}`);
+        assertTrue(await u.tab.follow(op), `${op}: ${u.tab.errorBox.textContent}`);
+        assertEq(u.tab.key, XREF[op].path);
+        assertTrue(re.test(curText(u.tab)), `${op}: dòng đang chọn "${curText(u.tab)}"`);
+        assertTrue(!u.tab.backBtn.disabled);
+        assertTrue(await u.tab.back());
+        assertEq(u.tab.key, 'job');
+        assertTrue(curText(u.tab).startsWith(op), `quay lại: ${curText(u.tab)}`);
+      }
+    });
+    test('Bấm chuột thật vào nút ↗ cũng mở hàm', async () => {
+      const u = make();
+      await u.tab.open('job');
+      u.tab.view.root.querySelector('[data-xref="DOUT"]').click();
+      for (let i = 0; i < 100 && u.tab.view.current < 0; i++) await new Promise((r) => setTimeout(r, 10));
+      assertEq(u.tab.key, 'control/yrc.js');
+      assertTrue(curText(u.tab).includes('_setOut('), curText(u.tab));
+    });
+    test('Tìm kiếm: đếm đúng, nhảy vòng tới/lui, xoá ô thì bỏ tô', async () => {
+      const u = make();
+      await u.tab.open('control/yrc.js');
+      const text = u.tab.view.text();
+      const exp = findMatches(text, 'jogto');
+      assertTrue(exp.length >= 2);
+      u.tab.search.value = 'jogto';
+      u.tab.find('jogto');
+      assertEq(u.tab.view.root.querySelectorAll('.src-line.hit').length, exp.length);
+      assertEq(u.tab.view.current, exp[0]);
+      assertEq(u.tab.countText.textContent, `1/${exp.length} dòng`);
+      u.tab.step(-1);
+      assertEq(u.tab.view.current, exp[exp.length - 1]);
+      u.tab.step(1);
+      assertEq(u.tab.view.current, exp[0]);
+      u.tab.search.value = '';
+      u.tab.find('');
+      assertEq(u.tab.view.root.querySelectorAll('.src-line.hit').length, 0);
+      assertEq(findMatches(text, '').length, 0);
+    });
+    test('Chọn mục trong danh sách hàm ⇒ cuộn tới đúng dòng', async () => {
+      const u = make();
+      await u.tab.open('kinematics/trajectory.js');
+      const s = u.tab.symbols.find((x) => x.name === 'MoveL');
+      u.tab.symSel.value = String(s.line);
+      u.tab.symSel.dispatchEvent(new Event('change'));
+      assertEq(u.tab.view.current, s.line);
+    });
+    test('Đổi robot/tệp 100 lần: không đăng ký thêm listener; DOM trở lại đúng số node', async () => {
+      const u = make();
+      await u.tab.select('R1');
+      const base = u.root.querySelectorAll('*').length;
+      const orig = EventTarget.prototype.addEventListener;
+      let added = 0;
+      EventTarget.prototype.addEventListener = function patched(...a) { added++; return orig.apply(this, a); };
+      try {
+        for (let i = 0; i < 100; i++) await u.tab.select(IDS[i % 4]);
+      } finally {
+        EventTarget.prototype.addEventListener = orig;
+      }
+      await u.tab.select('R1');
+      assertEq(added, 0);
+      assertEq(u.root.querySelectorAll('*').length, base);
+    });
+    test('Tab không đọc tệp khi chưa hiện (nạp lười)', () => {
+      fx.replaceChildren();
+      let reads = 0;
+      const sim = new Sim();
+      const bar = document.createElement('nav'); const views = document.createElement('div'); fx.append(bar, views);
+      const tabs = new Tabs(bar, views);
+      tabs.add({ id: 'a', label: 'a', create: () => ({}) });
+      const t = tabs.add({ id: 'source', label: '5', create: (v) => new TabSource(v, sim, { loader: async () => { reads++; return { ok: true, text: '' }; } }) });
+      assertEq(t.loaded, false);
+      assertEq(reads, 0);
+      tabs.activate('source');
+      assertEq(t.loaded, true);
+    });
+
+    section('.JBI — xuất / nạp ngược');
+    const fakeDate = '2026/01/02 03:04';
+    test('Khứ hồi 4 job gốc: đúng từng chuỗi lệnh, toạ độ P### sai < 0.001 mm / 0.001°', () => {
+      for (const id of IDS) {
+        const positions = buildPositions(id);
+        const text = exportJbi({ name: id, lines: PROGRAMS[id], positions, date: fakeDate });
+        const r = importJbi(text);
+        assertTrue(r.ok, `${id}: ${JSON.stringify(r.errors.slice(0, 3))}`);
+        assertEq(r.name, id);
+        assertEq(r.lines.length, PROGRAMS[id].length, `${id} số dòng`);
+        PROGRAMS[id].forEach((l, i) => assertEq(r.lines[i], l, `${id} dòng ${i}`));
+        const used = new Set(PROGRAMS[id].map((l) => (/^MOV[JL]\s+(P\d{3})/.exec(l) || [])[1]).filter(Boolean));
+        assertEq([...r.positions.keys()].sort().join(), [...used].sort().join(), `${id} tập điểm`);
+        for (const [pid, p] of r.positions) {
+          const o = positions.get(pid);
+          for (const k of ['x', 'y', 'z', 'rz']) assertNear(p[k], o[k], 0.001, `${id} ${pid}.${k}`);
+        }
+        assertEq(parseProgram(r.lines, { positions: r.positions }).errors.length, 0, `${id} parse lại`);
+      }
+    });
+    test('Cấu trúc tệp: các mục bắt buộc đúng thứ tự, NPOS đúng, lệnh dùng C##### (CRLF)', () => {
+      const text = exportJbi({ name: 'R1', lines: PROGRAMS.R1, positions: buildPositions('R1'), date: fakeDate });
+      assertTrue(text.endsWith('END\r\n') && !/[^\r]\n/.test(text), 'cần CRLF');
+      const rows = text.split('\r\n');
+      const order = ['/JOB', '//NAME R1', '//POS', '///NPOS ', '///TOOL 0', '///POSTYPE BASE', '///RECTAN', '///RCONF ', 'C00000=', '//INST', `///DATE ${fakeDate}`, '///ATTR ', '///GROUP1 RB1', 'NOP', "'PMAP C00000=", 'END'];
+      let at = -1;
+      for (const o of order) {
+        const i = rows.findIndex((r, k) => k > at && (o === 'NOP' || o === 'END' || o === '//POS' ? r === o : r.startsWith(o)));
+        assertTrue(i > at, `thiếu / sai thứ tự: ${o}`);
+        at = i;
+      }
+      const npos = Number(/\/\/\/NPOS (\d+),/.exec(text)[1]);
+      assertEq(rows.filter((r) => /^C\d{5}=(-?\d+\.\d+,){5}-?\d+\.\d+$/.test(r)).length, npos);
+      const inst = rows.slice(rows.indexOf('//INST'));
+      assertTrue(inst.every((r) => !/^MOV[JL]\s+P/.test(r)), 'còn lệnh dùng P###');
+      assertTrue(inst.some((r) => /^MOVL C\d{5} V=300\.0$/.test(r)));
+      assertTrue(!/-0\.0+(,|\r)/.test(text), 'có -0.000');
+    });
+    test('Tệp KHÔNG có PMAP (nguồn khác): cấp tên P100…, bỏ NOP/END bao ngoài', () => {
+      const text = ['/JOB', '//NAME DEMO', '//POS', '///NPOS 2,0,0,0,0,0', '///TOOL 0', '///POSTYPE ROBOT', '///RECTAN',
+        'C00000=100.000,0.000,50.000,180.0000,0.0000,0.0000', 'C00001=100.000,20.000,50.000,-180.0000,0.0000,15.0000',
+        '//INST', '///ATTR SC,RW', 'NOP', 'MOVJ C00000 VJ=10.00', 'MOVL C00001 V=20.0', 'END', ''].join('\n');
+      const r = importJbi(text);
+      assertTrue(r.ok, JSON.stringify(r.errors));
+      assertEq(r.lines.join(';'), 'MOVJ P100 VJ=10.00;MOVL P101 V=20.0');
+      assertEq(r.positions.get('P101').y, 20);
+      assertEq(r.positions.get('P101').rz, 15);
+    });
+    test('Lỗi nạp có số dòng, không ném ngoại lệ (8 trường hợp)', () => {
+      const good = exportJbi({ name: 'R2', lines: PROGRAMS.R2, positions: buildPositions('R2') });
+      const rows = good.split('\r\n');
+      const at = (re) => rows.findIndex((r) => re.test(r));
+      const mutate = (i, v) => rows.map((r, k) => (k === i ? v : r)).join('\n');
+      const iC = at(/^C00000=/);
+      const cases = [
+        ['', 0, /\/JOB/],
+        [mutate(0, 'JOB'), 0, /\/JOB/],
+        [mutate(at(/NPOS/), '///NPOS 99,0,0,0,0,0'), at(/NPOS/), /NPOS/],
+        [mutate(iC, 'C00000=1,2,3'), iC, /6 số/],
+        [mutate(iC, 'C00000=1,2,3,90.0,0,0'), iC, /hướng xuống/],
+        [mutate(at(/POSTYPE/), '///POSTYPE PULSE'), at(/POSTYPE/), /PULSE/],
+        [mutate(at(/^END$/), 'NOP'), at(/^END$/), /END/],
+        [mutate(at(/^MOVL C/), 'MOVL C99999 V=150.0'), at(/^MOVL C/), /C99999/],
+      ];
+      for (const [text, line, re] of cases) {
+        const r = importJbi(text);
+        assertEq(r.ok, false, String(re));
+        assertTrue(r.errors.some((e) => e.line === line && re.test(e.message)), `${re} @${line}: ${JSON.stringify(r.errors)}`);
+      }
+      for (const junk of [null, undefined, 123, '\u0000\u0001']) assertEq(importJbi(junk).ok, false);
+    });
+    test('Xuất: tên job sai hoặc điểm không có ⇒ ném lỗi rõ ràng', () => {
+      const positions = buildPositions('R1');
+      assertThrows(() => exportJbi({ name: 'a b', lines: [], positions }));
+      assertThrows(() => exportJbi({ name: 'X', lines: ['MOVL P199 V=10.0'], positions }));
+      const empty = exportJbi({ name: 'EMPTY', lines: [], positions });
+      assertTrue(empty.includes('///NPOS 0,0,0,0,0,0'));
+      assertEq(importJbi(empty).lines.length, 0);
+    });
+    test('jbi.js là hàm thuần: không DOM / THREE / Date / fetch', async () => {
+      const src = await raw('control/inform/jbi.js');
+      assertTrue(!/document\.|window\.|from ['"]three|new Date|Date\.now|fetch\(|localStorage/.test(src));
+    });
+    test('Nút "Tải .JBI": tên theo robot đang chọn, nội dung Blob = buildJbiFile (không tải thật)', async () => {
+      const u = make();
+      await u.tab.select('R3');
+      assertEq(u.tab.jbiBtn.textContent, 'Tải R3.JBI');
+      const origClick = HTMLAnchorElement.prototype.click;
+      const origUrl = URL.createObjectURL;
+      let name = ''; let blob = null;
+      HTMLAnchorElement.prototype.click = function fake() { name = this.download; };
+      URL.createObjectURL = (b) => { blob = b; return origUrl.call(URL, b); };
+      try {
+        u.tab.jbiBtn.click();
+      } finally {
+        HTMLAnchorElement.prototype.click = origClick;
+        URL.createObjectURL = origUrl;
+      }
+      assertEq(name, 'R3.JBI');
+      const r = importJbi(await blob.text());
+      assertTrue(r.ok);
+      assertEq(r.lines.join('\n'), PROGRAMS.R3.join('\n'));
+      assertEq(document.querySelectorAll('a[download]').length, 0, 'còn sót thẻ a');
+      assertTrue(typeof downloadText === 'function');
+    });
+
+    section('Kiến trúc');
+    test('Tệp mới ≤ 400 dòng, không innerHTML; control/ không import ui/', async () => {
+      for (const f of ['ui/tabSource.js', 'ui/codeView.js', 'ui/sourceManifest.js', 'control/inform/jbi.js']) {
+        const src = await raw(f);
+        assertTrue(src.split('\n').length <= 400, `${f} > 400 dòng`);
+        assertTrue(!/innerHTML/.test(src), `${f} dùng innerHTML`);
+        if (f.startsWith('control/')) assertTrue(!/from ['"][./]*ui\//.test(src), `${f} import ui`);
+      }
+    });
+
+    run();
+  </script>
+</body>
+</html>

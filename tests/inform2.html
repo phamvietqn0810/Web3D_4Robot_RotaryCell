@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · INFORM mở rộng (Task 15): lệnh Bảng 4, biến B/I/D, MOVC, LOOP_LIMIT</title>
+  <link rel="stylesheet" href="../css/theme.css">
+  <link rel="stylesheet" href="../css/components.css">
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; overflow: auto; height: auto; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fx { position: absolute; left: -9999px; width: 420px; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 15 — tập lệnh INFORM mở rộng (Bảng 4 Bài 1), biến B/I/D, MOVC, chống treo vòng lặp (headless)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fx"></div>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { MM } from '../js/utils/math.js';
+    import { FixedStepper } from '../js/utils/fixedStepper.js';
+    import { parseProgram } from '../js/control/inform/parser.js';
+    import { parseCondition } from '../js/control/inform/conditions.js';
+    import { Interpreter, STATUS, ERR } from '../js/control/inform/interpreter.js';
+    import { Variables, applyVarOp, parseVarName, VAR_TYPES } from '../js/control/inform/variables.js';
+    import { buildPositions, positionToPose } from '../js/control/inform/positions.js';
+    import { exportJbi, importJbi } from '../js/control/inform/jbi.js';
+    import { YRC } from '../js/control/yrc.js';
+    import { Sim } from '../js/control/sim.js';
+    import { MoveC, circleThrough } from '../js/kinematics/trajectory.js';
+    import { getKin } from '../js/kinematics/robotKin.js';
+    import { maxJointStep, limitsOf } from '../js/kinematics/limits.js';
+    import { TabInform } from '../js/ui/tabInform.js';
+
+    const DT = C.SIM_DT;
+
+    // ───────────── Tiện ích ─────────────
+    /** Host giả: chuyển động chỉ "xong" khi test đặt busy = false. */
+    function fakeHost(ins = {}) {
+      const h = { ins: { ...ins }, outs: [], state: [], moves: [], busy: false, stops: 0, copies: [] };
+      h.readIn = (n) => !!h.ins[n];
+      h.setOut = (n, on) => { h.outs.push([n, on]); h.state[n] = on; };
+      h.startMove = (node, vj) => { h.moves.push({ op: node.op, pos: node.pos, vj }); h.busy = true; return true; };
+      h.moveBusy = () => h.busy;
+      h.stopMove = () => { h.stops++; h.busy = false; };
+      h.copyPosition = (dst, src) => { h.copies.push([dst, src]); return true; };
+      return h;
+    }
+    /** Dựng bộ thông dịch từ {JOB: dòng} (bắt buộc parse sạch) rồi start job đầu tiên. */
+    function build(jobs, host = fakeHost()) {
+      const parsed = {};
+      for (const [name, lines] of Object.entries(jobs)) {
+        parsed[name] = parseProgram(lines);
+        assertEq(parsed[name].errors.length, 0, `${name}: ${JSON.stringify(parsed[name].errors)}`);
+      }
+      const it = new Interpreter(parsed, host);
+      it.start(Object.keys(jobs)[0]);
+      return { it, host };
+    }
+    const exec = (lines, host) => { const r = build({ MAIN: lines }, host); r.it.update(DT); return r; };
+    const onOuts = (host) => host.outs.filter(([, on]) => on).map(([n]) => n).join();
+
+    /** Mỗi dòng trong `bad` phải bị báo lỗi đúng số dòng; dòng đệm NOP không được báo lỗi. */
+    function expectErrorAt(bad, opts) {
+      for (const line of Array.isArray(bad) ? bad : [bad]) {
+        const r = parseProgram(['NOP', "'dem", line, 'NOP'], opts);
+        assertTrue(r.errors.length >= 1, `"${line}" phải lỗi`);
+        assertTrue(r.errors.every((e) => e.line === 2), `"${line}" sai số dòng: ${JSON.stringify(r.errors)}`);
+      }
+    }
+    function expectOk(lines, ops) {
+      const r = parseProgram(lines);
+      assertEq(r.errors.length, 0, JSON.stringify(r.errors));
+      assertEq(r.nodes.map((n) => n.op).join(' '), ops);
+      return r;
+    }
+
+    // ════════════════════════ 1. Cú pháp từng lệnh mới ════════════════════════
+    section('Parser: mỗi lệnh mới ≥ 2 dạng hợp lệ + ≥ 1 lỗi đúng số dòng');
+
+    test('PULSE OT#(n) T=s', () => {
+      const r = expectOk(['PULSE OT#(5) T=1.00', 'pulse ot#(8) t=0.05'], 'PULSE PULSE');
+      assertEq(r.nodes[0].n, 5); assertEq(r.nodes[0].t, 1); assertEq(r.nodes[1].t, 0.05);
+      expectErrorAt(['PULSE OT#(9) T=1', 'PULSE OT#(1) T=0', 'PULSE OT#(1)', 'PULSE IN#(1) T=1']);
+    });
+
+    test('WAIT IN#(n)=ON|OFF [T=s]', () => {
+      const r = expectOk(['WAIT IN#(5)=ON T=2.50', 'WAIT IN#(6)=OFF T=0.10', 'WAIT IN#(1)=ON'], 'WAIT WAIT WAIT');
+      assertEq(r.nodes[0].t, 2.5); assertEq(r.nodes[1].on, false); assertEq(r.nodes[2].t, null);
+      expectErrorAt(['WAIT IN#(5)=ON T=0', 'WAIT IN#(0)=ON T=1', 'WAIT IN#(5)=1 T=1', 'WAIT IN#(5)=ON T=']);
+    });
+
+    test('DIN B### IN#(n)', () => {
+      const r = expectOk(['DIN B000 IN#(5)', 'DIN B099 IN#(8)'], 'DIN DIN');
+      assertEq(r.nodes[1].dst.index, 99);
+      expectErrorAt(['DIN I000 IN#(5)', 'DIN B100 IN#(5)', 'DIN B000 IN#(9)', 'DIN B000 OT#(1)']);
+    });
+
+    test('SET / ADD / SUB / INC / DEC trên B, I, D', () => {
+      expectOk(['SET B000 255', 'SET I001 -32768', 'SET D002 2147483647', 'SET I003 I001'], 'SET SET SET SET');
+      expectOk(['ADD I000 5', 'ADD D000 D001'], 'ADD ADD');
+      expectOk(['SUB B000 1', 'SUB I000 I099'], 'SUB SUB');
+      expectOk(['INC I000', 'INC B010'], 'INC INC');
+      expectOk(['DEC D000', 'DEC I010'], 'DEC DEC');
+      expectErrorAt(['SET B000 256', 'SET B000 -1', 'SET I000 32768', 'SET D000 2147483648', 'SET X000 1', 'SET I100 1',
+        'SET I000 B000', 'SET I000 1.5', 'SET I000']);
+      expectErrorAt(['ADD I000 D000', 'ADD I000', 'SUB B000 300', 'INC I000 1', 'INC IN#(1)', 'DEC P001', 'DEC']);
+    });
+
+    test('AND / OR B### B###', () => {
+      expectOk(['AND B000 B001', 'AND B099 B000'], 'AND AND');
+      expectOk(['OR B000 B001', 'OR B005 B006'], 'OR OR');
+      expectErrorAt(['AND I000 I001', 'AND B000 1', 'AND B000', 'OR B000 I001', 'OR D000 B001', 'OR B000 B100']);
+    });
+
+    test('SET P### P###: chỉ ghi P100–P199; P001–P099 báo "điểm nhà máy chỉ đọc"', () => {
+      const r = expectOk(['SET P100 P001', 'SET P199 P100'], 'SETP SETP');
+      assertEq(r.nodes[0].dst, 'P100'); assertEq(r.nodes[0].src, 'P001');
+      for (const bad of ['SET P001 P100', 'SET P099 P001', 'SET P000 P001']) {
+        const x = parseProgram(['NOP', bad]);
+        assertEq(x.errors[0].line, 1, bad);
+        assertTrue(x.errors.some((e) => /điểm nhà máy chỉ đọc/.test(e.message)), `${bad}: ${JSON.stringify(x.errors)}`);
+      }
+      expectErrorAt(['SET P200 P001', 'SET P100 P1', 'SET P1000 P001', 'SET P100 5']);
+      const positions = buildPositions('R1');
+      expectErrorAt('SET P101 P150', { positions });        // nguồn không tồn tại, không lệnh nào tạo ra
+      assertEq(parseProgram(['SET P100 P001', 'MOVJ P100 VJ=10', 'SET P101 P100'], { positions }).errors.length, 0);
+    });
+
+    test('IF (đk) THEN / ELSEIF / ELSE / ENDIF — ghép lồng nhau; thiếu ENDIF báo đúng dòng', () => {
+      const r = expectOk(['IF (I000<4) THEN', 'IF (IN#(5)=ON) THEN', 'NOP', 'ENDIF', 'ELSEIF (I000=4) THEN', 'ELSE', 'ENDIF'],
+        'IF IF NOP ENDIF ELSEIF ELSE ENDIF');
+      assertEq(r.nodes[0].next, 4); assertEq(r.nodes[4].next, 5); assertEq(r.nodes[5].next, 6);
+      for (const i of [0, 4, 5]) assertEq(r.nodes[i].end, 6);
+      assertEq(r.nodes[1].end, 3);
+      expectOk(['if(B000<>1)then', 'endif'], 'IF ENDIF');
+      const errLines = (src) => parseProgram(src).errors.map((e) => e.line).join();
+      assertEq(errLines(['NOP', 'IF (I000=1) THEN', 'NOP']), '1', 'thiếu ENDIF');
+      assertEq(errLines(['IF (I000=1) THEN', 'IF (I000=2) THEN', 'ENDIF']), '0', 'khối ngoài thiếu ENDIF');
+      assertEq(errLines(['NOP', 'ENDIF']), '1');
+      assertEq(errLines(['ELSE']), '0');
+      assertEq(errLines(['ELSEIF (I000=1) THEN']), '0');
+      assertEq(errLines(['IF (I000=1) THEN', 'ELSE', 'ELSE', 'ENDIF']), '2');
+      assertEq(errLines(['IF (I000=1) THEN', 'ELSE', 'ELSEIF (I000=2) THEN', 'ENDIF']), '2');
+      assertEq(errLines(['IF (I000?1) THEN', 'NOP', 'ENDIF']), '0', 'điều kiện sai không kéo theo lỗi ENDIF');
+      assertEq(errLines(['IF I000=1 THEN']), '0', 'thiếu ngoặc');
+    });
+
+    test('CALL / RET / PAUSE có điều kiện; JUMP … IF biến', () => {
+      expectOk(['CALL JOB:PICK-P1 IF IN#(5)=ON', 'CALL JOB:SUB_2 IF I000>3', 'CALL JOB:A'], 'CALL CALL CALL');
+      expectOk(['RET', 'RET IF B000=1', 'RET IF IN#(2)=OFF'], 'RET RET RET');
+      expectOk(['PAUSE', 'PAUSE IF D000>D001', 'PAUSE IF $TIMEOUT=ON'], 'PAUSE PAUSE PAUSE');
+      expectOk(['*A', 'JUMP *A IF I000=1', 'JUMP *A IF D005<>-7'], 'LABEL JUMP JUMP');
+      expectErrorAt(['CALL JOB:X IF', 'CALL JOB:X IF IN#(5)<>ON', 'CALL JOB:X IF I000', 'RET IF IN#(9)=ON', 'RET 5',
+        'PAUSE IF I000<=3', 'PAUSE IF I000>=3', 'PAUSE IF I000=B000', 'PAUSE IF 3=I000', 'RET IF IN#(1)=1']);
+    });
+
+    test('SPEED VJ=; MOVJ được bỏ VJ=', () => {
+      const r = expectOk(['SPEED VJ=50.0', 'SPEED VJ=0.01', 'MOVJ P001'], 'SPEED SPEED MOVJ');
+      assertEq(r.nodes[2].vj, null);
+      expectErrorAt(['SPEED VJ=0', 'SPEED VJ=101', 'SPEED V=100', 'SPEED']);
+    });
+
+    test('PL=0…8: đọc được; PL > 0 sinh cảnh báo (không phải lỗi); PL > 8 là lỗi', () => {
+      const r = parseProgram(['MOVJ P001 VJ=10 PL=0', 'MOVL P010 V=100 PL=3', 'MOVJ P001 PL=8']);
+      assertEq(r.errors.length, 0, JSON.stringify(r.errors));
+      assertEq(r.nodes.map((n) => n.pl).join(), '0,3,8');
+      assertEq(r.warnings.map((w) => w.line).join(), '1,2');
+      expectErrorAt(['MOVJ P001 VJ=10 PL=9', 'MOVL P010 V=100 PL=-1', 'MOVL P010 PL=1 V=100']);
+    });
+
+    test('MOVC: ≥ 3 lệnh liên tiếp (cho phép chú thích xen giữa); ghép đúng đường tròn từng đoạn', () => {
+      const r = parseProgram(['MOVC P010 V=100', "'giua", 'MOVC P020 V=100', '', 'MOVC P030 V=100 PL=0', 'MOVC P040 V=50']);
+      assertEq(r.errors.length, 0, JSON.stringify(r.errors));
+      const arcs = r.nodes.filter((n) => n.op === 'MOVC').map((n) => (n.arc ? `${n.from}:${n.arc.join('/')}` : '-'));
+      assertEq(arcs.join(' | '), '- | P010:P010/P020/P030 | P020:P020/P030/P040 | P030:P020/P030/P040');
+      expectOk(['MOVC P010 V=10', 'MOVC P020 V=10', 'MOVC P030 V=10'], 'MOVC MOVC MOVC');
+      const e1 = parseProgram(['NOP', 'MOVC P010 V=100', 'MOVC P020 V=100', 'NOP']);
+      assertEq(e1.errors.map((e) => e.line).join(), '1', 'chỉ 2 lệnh');
+      const e2 = parseProgram(['MOVC P010 V=100', 'MOVC P020 V=100', 'DOUT OT#(1) ON', 'MOVC P030 V=100']);
+      assertEq(e2.errors.map((e) => e.line).join(), '0,3', 'DOUT cắt nhóm');
+      expectErrorAt(['MOVC P010', 'MOVC P010 V=0', 'MOVC P010 VJ=10']);
+    });
+
+    test('MOVL … UNTIL IN#(n)=ON|OFF', () => {
+      const r = expectOk(['MOVL P010 V=50 UNTIL IN#(5)=ON', 'MOVL P011 V=50 PL=0 UNTIL IN#(6)=OFF'], 'MOVL MOVL');
+      assertEq(r.nodes[0].until.n, 5); assertEq(r.nodes[1].until.on, false);
+      expectErrorAt(['MOVL P010 V=50 UNTIL IN#(9)=ON', 'MOVL P010 V=50 UNTIL', 'MOVJ P010 VJ=5 UNTIL IN#(1)=ON',
+        'MOVL P010 V=50 UNTIL I000=1']);
+    });
+
+    test('Parser không bao giờ ném ngoại lệ (2000 dòng ngẫu nhiên + đầu vào lạ)', () => {
+      const words = ['MOVJ', 'MOVL', 'MOVC', 'PULSE', 'WAIT', 'DIN', 'SET', 'ADD', 'INC', 'AND', 'IF', 'ELSEIF', 'ELSE', 'ENDIF',
+        'CALL', 'RET', 'PAUSE', 'SPEED', 'UNTIL', 'JUMP', '*A', '(', ')', 'THEN', 'IN#(1)=ON', 'P001', 'P100', 'B000', 'I999',
+        '$TIMEOUT=', '=', '<>', '-1', 'T=', 'V=', 'PL=9', 'JOB:', 'constructor', '__proto__', 'toString', "'", ' '];
+      let seed = 7;
+      const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+      for (let k = 0; k < 200; k++) {
+        const src = Array.from({ length: 10 }, () => Array.from({ length: 1 + rnd(5) }, () => words[rnd(words.length)]).join(' '));
+        const r = parseProgram(src, { positions: buildPositions('R1') });
+        assertEq(r.nodes.length, 10);
+        assertTrue(r.errors.every((e) => e.line >= 0 && e.line < 10 && typeof e.message === 'string'));
+      }
+      for (const bad of [null, undefined, 42, {}, [null, 7, {}, undefined, '\u0000'], ['IF (' + '('.repeat(5000)]]) {
+        assertTrue(Array.isArray(parseProgram(bad).errors));
+      }
+      for (const bad of [null, undefined, '', '((((', '__proto__=1']) assertTrue(typeof parseCondition(bad).error === 'string');
+    });
+
+    // ════════════════════════ 2. PULSE / WAIT theo thời gian mô phỏng ════════════════════════
+    section('PULSE · WAIT … T= · $TIMEOUT · DIN');
+
+    test('PULSE OT#(1) T=0.50 giữ ON 0.500 s ± 1 bước ở simSpeed 0.2 / 1 / 3; job KHÔNG bị chặn', () => {
+      for (const speed of [0.2, 1, 3]) {
+        const { it, host } = build({ MAIN: ['PULSE OT#(1) T=0.50', 'DOUT OT#(2) ON', 'TIMER T=2.0', 'END'] });
+        const st = new FixedStepper({ speed });
+        let tOn = null; let tOff = null;
+        for (let f = 0; f < 3000 && tOff === null; f++) {
+          st.advance(1 / 60, (dt) => {
+            it.update(dt);
+            if (tOn === null && host.state[1] === true) { tOn = st.simTime; assertTrue(host.state[2] === true, 'lệnh kế chạy ngay cùng bước'); }
+            else if (tOn !== null && tOff === null && host.state[1] === false) tOff = st.simTime;
+          });
+        }
+        assertNear(tOff - tOn, 0.5, DT + 1e-9, `simSpeed ${speed}`);
+      }
+    });
+
+    test('PULSE vẫn tắt đúng hạn khi job đã DONE; hold() đóng băng xung; DOUT cùng ngõ huỷ xung', () => {
+      const a = build({ MAIN: ['PULSE OT#(5) T=0.25', 'END'] });
+      let n = 0;
+      do { a.it.update(DT); n++; } while (a.host.state[5] && n < 1000);
+      assertEq(a.it.status, STATUS.DONE); assertNear((n - 1) * DT, 0.25, DT + 1e-9);
+
+      const b = build({ MAIN: ['PULSE OT#(5) T=0.25', 'TIMER T=5', 'END'] });
+      for (let i = 0; i < 10; i++) b.it.update(DT);
+      b.it.hold();
+      for (let i = 0; i < 600; i++) b.it.update(DT);
+      assertEq(b.host.state[5], true, 'đang hold: xung đứng yên');
+      b.it.resume();
+      for (let i = 0; i < 40; i++) b.it.update(DT);
+      assertEq(b.host.state[5], false);
+
+      const c = build({ MAIN: ['PULSE OT#(5) T=0.10', 'DOUT OT#(5) ON', 'TIMER T=5', 'END'] });
+      for (let i = 0; i < 120; i++) c.it.update(DT);
+      assertEq(c.host.state[5], true, 'DOUT ON giữ nguyên sau hạn của xung đã huỷ');
+    });
+
+    test('start() lại giữa chừng: xung đang chạy được tắt, không kẹt ON', () => {
+      const { it, host } = build({ MAIN: ['PULSE OT#(6) T=9', 'TIMER T=20', 'END'] });
+      it.update(DT);
+      assertEq(host.state[6], true);
+      it.start('MAIN');
+      assertEq(host.state[6], false);
+    });
+
+    test('WAIT … T= hết giờ đúng hạn ± 1 bước (0.2 / 1 / 3×), chạy tiếp và bật $TIMEOUT', () => {
+      for (const speed of [0.2, 1, 3]) {
+        const { it, host } = build({ MAIN: ['WAIT IN#(5)=ON T=0.50', 'DOUT OT#(1) ON', 'END'] });
+        const st = new FixedStepper({ speed });
+        let t0 = null; let t1 = null;
+        for (let f = 0; f < 3000 && t1 === null; f++) {
+          st.advance(1 / 60, (dt) => {
+            it.update(dt);
+            if (t0 === null) t0 = st.simTime;
+            if (t1 === null && host.state[1]) t1 = st.simTime;
+          });
+        }
+        assertNear(t1 - t0, 0.5, DT + 1e-9, `simSpeed ${speed}`);
+        assertEq(it.timeoutFlag, true);
+      }
+    });
+
+    test('WAIT … T=: điều kiện đến trước hạn ⇒ chạy tiếp ngay, $TIMEOUT = OFF; WAIT không T= chờ mãi', () => {
+      const { it, host } = build({ MAIN: ['WAIT IN#(5)=ON T=5', 'DOUT OT#(1) ON', 'END'] });
+      for (let i = 0; i < 24; i++) it.update(DT);
+      assertEq(it.status, STATUS.WAITING);
+      host.ins[5] = true; it.update(DT);
+      assertEq(host.state[1], true); assertEq(it.timeoutFlag, false);
+      const w = build({ MAIN: ['WAIT IN#(5)=ON', 'END'] });
+      for (let i = 0; i < 6000; i++) w.it.update(DT);
+      assertEq(w.it.status, STATUS.WAITING);
+    });
+
+    test('$TIMEOUT dùng được trong điều kiện; WAIT thoả ngay xoá cờ cũ', () => {
+      const lines = ['WAIT IN#(5)=ON T=0.05', 'IF ($TIMEOUT=ON) THEN', 'DOUT OT#(7) ON', 'ENDIF',
+        'WAIT IN#(6)=ON T=1', 'JUMP *E IF $TIMEOUT=OFF', 'DOUT OT#(8) ON', '*E', 'END'];
+      const { it, host } = build({ MAIN: lines }, fakeHost({ 6: true }));
+      for (let i = 0; i < 30; i++) it.update(DT);
+      assertEq(onOuts(host), '7'); assertEq(it.timeoutFlag, false); assertEq(it.status, STATUS.DONE);
+    });
+
+    test('DIN B### IN#(n) ghi 1 / 0', () => {
+      const { it } = exec(['SET B001 9', 'DIN B000 IN#(5)', 'DIN B001 IN#(6)', 'END'], fakeHost({ 5: true }));
+      assertEq(it.vars.get('B', 0), 1); assertEq(it.vars.get('B', 1), 0);
+    });
+
+    // ════════════════════════ 3. Biến & điều kiện ════════════════════════
+    section('Biến B/I/D · bảng chân trị điều kiện');
+
+    test('Variables: miền giá trị từng loại, 100 biến mỗi loại, ngoài miền thì giữ giá trị cũ', () => {
+      const v = new Variables();
+      for (const [type, r] of Object.entries(VAR_TYPES)) {
+        assertTrue(v.set(type, 99, r.max) && v.set(type, 0, r.min));
+        assertTrue(!v.set(type, 0, r.min - 1) && !v.set(type, 99, r.max + 1) && !v.set(type, 100, 0) && !v.set(type, 1, 0.5));
+        assertEq(v.get(type, 99), r.max); assertEq(v.get(type, 0), r.min);
+      }
+      assertEq(parseVarName('B100'), null); assertEq(parseVarName('i007').type, 'I');
+      const ver = v.version; v.set('B', 99, 255); assertEq(v.version, ver, 'ghi cùng giá trị không tăng version');
+      v.clear(); assertEq(v.get('D', 99), 0);
+      assertTrue(applyVarOp(v, 'DEC', { type: 'I', index: 0 }, 0)); assertEq(v.get('I', 0), -1);
+    });
+
+    test('SET / ADD / SUB / INC / DEC tính đúng (hằng và biến), biến giữ nguyên sau khi start() lại', () => {
+      const { it } = exec(['SET I000 10', 'SET I001 -3', 'ADD I000 I001', 'ADD I000 100', 'SUB I000 7', 'SUB I000 I001',
+        'INC I000', 'INC I000', 'DEC I000', 'SET D000 100000', 'ADD D000 D000', 'SET B002 200', 'SET B003 B002', 'END']);
+      assertEq(it.vars.get('I', 0), 104); assertEq(it.vars.get('D', 0), 200000); assertEq(it.vars.get('B', 3), 200);
+      it.start('MAIN');
+      assertEq(it.vars.get('I', 0), 104);
+    });
+
+    test('Tràn miền ⇒ ERROR mã VAR_OVERFLOW đúng dòng, biến không đổi', () => {
+      for (const [lines, type, keep] of [
+        [['SET B000 255', 'INC B000'], 'B', 255], [['NOP', 'DEC B000'], 'B', 0],
+        [['SET I000 32000', 'ADD I000 1000'], 'I', 32000], [['SET D000 2147483647', 'INC D000'], 'D', 2147483647],
+      ]) {
+        const { it } = exec([...lines, 'DOUT OT#(1) ON']);
+        assertEq(it.status, STATUS.ERROR); assertEq(it.errorCode, ERR.VAR_OVERFLOW); assertEq(it.errorLine, 1);
+        assertEq(it.vars.get(type, 0), keep);
+      }
+    });
+
+    test('AND / OR trên B đúng bảng chân trị (kết quả ghi vào biến thứ nhất); với byte là phép theo bit', () => {
+      for (const op of ['AND', 'OR']) {
+        for (const a of [0, 1]) {
+          for (const b of [0, 1]) {
+            const { it } = exec([`SET B000 ${a}`, `SET B001 ${b}`, `${op} B000 B001`, 'END']);
+            assertEq(it.vars.get('B', 0), op === 'AND' ? Number(a && b) : Number(a || b), `${a} ${op} ${b}`);
+            assertEq(it.vars.get('B', 1), b);
+          }
+        }
+        const { it } = exec(['SET B000 12', 'SET B001 10', `${op} B000 B001`, 'END']);
+        assertEq(it.vars.get('B', 0), op === 'AND' ? 8 : 14);
+      }
+    });
+
+    const TRUTH = { '=': (a, b) => a === b, '<>': (a, b) => a !== b, '<': (a, b) => a < b, '>': (a, b) => a > b };
+    const OFFSET = { B: 0, I: -200, D: 100000 };     // I thử số âm, D thử số vượt 16 bit
+
+    /** Chạy mọi tổ hợp 4 toán tử × 3 loại biến × (hằng | biến) × (nhỏ hơn, bằng, lớn hơn). */
+    function truthTable(makeJobs, check) {
+      let cases = 0;
+      for (const type of ['B', 'I', 'D']) {
+        for (const cmp of Object.keys(TRUTH)) {
+          for (const delta of [-2, 0, 2]) {
+            for (const rhsVar of [false, true]) {
+              const b = OFFSET[type] + 5; const a = b + delta;
+              const cond = `${type}000${cmp}${rhsVar ? `${type}001` : b}`;
+              const jobs = makeJobs([`SET ${type}000 ${a}`, `SET ${type}001 ${b}`], cond);
+              const { it, host } = build(jobs);
+              it.update(DT);
+              assertEq(it.status, STATUS.DONE, cond);
+              check(host, TRUTH[cmp](a, b), `${cond} (trái = ${a}, phải = ${b})`);
+              cases++;
+            }
+          }
+        }
+      }
+      assertEq(cases, 72);
+    }
+
+    test('Bảng chân trị cho JUMP … IF (72 trường hợp)', () => {
+      truthTable((setup, c) => ({ MAIN: [...setup, `JUMP *T IF ${c}`, 'DOUT OT#(2) ON', 'END', '*T', 'DOUT OT#(1) ON', 'END'] }),
+        (host, truth, msg) => assertEq(onOuts(host), truth ? '1' : '2', msg));
+    });
+
+    test('Bảng chân trị cho CALL … IF (72 trường hợp)', () => {
+      truthTable((setup, c) => ({ MAIN: [...setup, `CALL JOB:SUB IF ${c}`, 'DOUT OT#(2) ON', 'END'], SUB: ['DOUT OT#(1) ON', 'END'] }),
+        (host, truth, msg) => assertEq(onOuts(host), truth ? '1,2' : '2', msg));
+    });
+
+    test('Bảng chân trị cho IF / ELSE và ELSEIF / ELSE (72 + 72 trường hợp)', () => {
+      truthTable((setup, c) => ({ MAIN: [...setup, `IF (${c}) THEN`, 'DOUT OT#(1) ON', 'ELSE', 'DOUT OT#(2) ON', 'ENDIF',
+        'DOUT OT#(3) ON', 'END'] }), (host, truth, msg) => assertEq(onOuts(host), truth ? '1,3' : '2,3', msg));
+      truthTable((setup, c) => ({ MAIN: [...setup, 'IF (B099=99) THEN', 'DOUT OT#(4) ON', `ELSEIF (${c}) THEN`, 'DOUT OT#(1) ON',
+        'ELSE', 'DOUT OT#(2) ON', 'ENDIF', 'DOUT OT#(3) ON', 'END'] }),
+      (host, truth, msg) => assertEq(onOuts(host), truth ? '1,3' : '2,3', msg));
+    });
+
+    test('Điều kiện IN#(n)=ON|OFF trong IF / ELSEIF / CALL / RET', () => {
+      const lines = ['IF (IN#(5)=ON) THEN', 'DOUT OT#(1) ON', 'ELSEIF (IN#(6)=OFF) THEN', 'DOUT OT#(2) ON', 'ELSE',
+        'DOUT OT#(3) ON', 'ENDIF', 'RET IF IN#(7)=ON', 'DOUT OT#(4) ON', 'END'];
+      for (const [ins, want] of [[{ 5: true }, '1,4'], [{}, '2,4'], [{ 6: true }, '3,4'], [{ 5: true, 7: true }, '1']]) {
+        assertEq(onOuts(exec(lines, fakeHost(ins)).host), want, JSON.stringify(ins));
+      }
+    });
+
+    test('IF lồng 3 tầng + nhiều ELSEIF: mỗi giá trị đi đúng một nhánh', () => {
+      const lines = ['IF (I000<10) THEN', 'IF (I000=1) THEN', 'DOUT OT#(1) ON', 'ELSEIF (I000=2) THEN', 'IF (I001=0) THEN',
+        'DOUT OT#(2) ON', 'ENDIF', 'ELSEIF (I000=3) THEN', 'DOUT OT#(3) ON', 'ENDIF', 'ELSE', 'DOUT OT#(4) ON', 'ENDIF',
+        'DOUT OT#(8) ON', 'END'];
+      for (const [v, want] of [[1, '1,8'], [2, '2,8'], [3, '3,8'], [4, '8'], [50, '4,8']]) {
+        assertEq(onOuts(exec([`SET I000 ${v}`, ...lines]).host), want, `I000=${v}`);
+      }
+    });
+
+    test('Bài đếm tầng: I000 đếm 0…3, JUMP *TANG IF I000=k chọn đúng tầng, đủ 4 thì xoá đếm', () => {
+      const lines = ['*TOP', 'JUMP *T0 IF I000=0', 'JUMP *T1 IF I000=1', 'JUMP *T2 IF I000=2', 'JUMP *T3 IF I000=3',
+        '*T0', 'PULSE OT#(1) T=0.01', 'JUMP *NEXT', '*T1', 'PULSE OT#(2) T=0.01', 'JUMP *NEXT',
+        '*T2', 'PULSE OT#(3) T=0.01', 'JUMP *NEXT', '*T3', 'PULSE OT#(4) T=0.01',
+        '*NEXT', 'INC I000', 'IF (I000>3) THEN', 'SET I000 0', 'INC I001', 'ENDIF', 'TIMER T=0.05',
+        'JUMP *TOP IF I001<2', 'END'];
+      const { it, host } = build({ MAIN: lines });
+      for (let i = 0; i < 2000 && it.status !== STATUS.DONE; i++) it.update(DT);
+      assertEq(it.status, STATUS.DONE); assertEq(onOuts(host), '1,2,3,4,1,2,3,4');
+    });
+
+    test('RET: về job gọi; RET ở job chính ⇒ DONE. PAUSE: đứng tới unpause(), hold/resume không làm mất PAUSE', () => {
+      const { it, host } = build({
+        MAIN: ['CALL JOB:SUB', 'DOUT OT#(2) ON', 'PAUSE IF B000=1', 'DOUT OT#(3) ON', 'RET', 'DOUT OT#(4) ON'],
+        SUB: ['DOUT OT#(1) ON', 'SET B000 1', 'RET IF B000=1', 'DOUT OT#(5) ON'],
+      });
+      for (let i = 0; i < 200; i++) it.update(DT);
+      assertEq(it.status, STATUS.PAUSED); assertEq(onOuts(host), '1,2'); assertEq(it.currentLine, 2);
+      it.hold(); assertEq(it.unpause(), false, 'đang hold thì không unpause'); it.resume();
+      assertEq(it.status, STATUS.PAUSED);
+      assertEq(it.unpause(), true); it.update(DT);
+      assertEq(it.status, STATUS.DONE); assertEq(onOuts(host), '1,2,3');
+      const skip = exec(['PAUSE IF B000=1', 'DOUT OT#(1) ON', 'END']);
+      assertEq(skip.it.status, STATUS.DONE); assertEq(onOuts(skip.host), '1');
+    });
+
+    // ════════════════════════ 4. Mã lỗi & chống treo ════════════════════════
+    section('Mã lỗi · LOOP_LIMIT');
+
+    test('*L / JUMP *L ⇒ ERROR LOOP_LIMIT ngay trong bước đầu, đúng số dòng, sự kiện error phát đúng 1 lần', () => {
+      const it = new Interpreter({ MAIN: parseProgram(['NOP', "'x", '*L', 'JUMP *L']) }, fakeHost());
+      const events = [];
+      it.events.on('error', (e) => events.push(e));
+      it.start('MAIN'); it.update(DT);
+      assertEq(it.status, STATUS.ERROR); assertEq(it.errorCode, ERR.LOOP_LIMIT);
+      assertTrue(it.errorLine === 2 || it.errorLine === 3, `dòng ${it.errorLine} phải nằm trong vòng lặp`);
+      for (let i = 0; i < 10; i++) it.update(DT);
+      assertEq(events.length, 1); assertEq(events[0].code, ERR.LOOP_LIMIT);
+    });
+
+    test('Mọi dạng vòng lặp không tốn thời gian đều bị bắt (SET, CALL/RET, IF, UNTIL đã thoả, WAIT thoả, TIMER T=0)', () => {
+      const loops = [
+        { MAIN: ['*L', 'SET B000 1', 'JUMP *L IF B000=1'] },
+        { MAIN: ['*L', 'CALL JOB:S', 'JUMP *L'], S: ['RET'] },
+        { MAIN: ['*L', 'IF (B000=0) THEN', 'NOP', 'ENDIF', 'JUMP *L'] },
+        { MAIN: ['*L', 'MOVL P010 V=10 UNTIL IN#(5)=OFF', 'JUMP *L'] },
+        { MAIN: ['*L', 'WAIT IN#(5)=OFF', 'TIMER T=0', 'PULSE OT#(1) T=1', 'JUMP *L'] },
+      ];
+      for (const jobs of loops) {
+        const { it } = build(jobs);
+        it.update(DT);
+        assertEq(it.errorCode, ERR.LOOP_LIMIT, JSON.stringify(jobs.MAIN));
+      }
+    });
+
+    test('Đúng MAX_INSTR_PER_STEP lệnh tức thì rồi TIMER thì không lỗi; thừa 1 lệnh thì LOOP_LIMIT', () => {
+      const n = C.INFORM.MAX_INSTR_PER_STEP;
+      assertEq(n, 2000);
+      const ok = exec([...Array(n).fill('NOP'), 'TIMER T=1', 'END']);
+      assertEq(ok.it.status, STATUS.TIMER);
+      const bad = exec([...Array(n + 1).fill('NOP'), 'TIMER T=1', 'END']);
+      assertEq(bad.it.errorCode, ERR.LOOP_LIMIT); assertEq(bad.it.errorLine, n);
+    });
+
+    test('Vòng đếm 1000 lần có TIMER bên trong chạy bình thường', () => {
+      const { it } = build({ MAIN: ['SET I000 0', '*L', 'INC I000', 'TIMER T=0.01', 'JUMP *L IF I000<1000', 'END'] });
+      let steps = 0;
+      while (it.status !== STATUS.DONE && it.status !== STATUS.ERROR && steps < 20000) { it.update(DT); steps++; }
+      assertEq(it.status, STATUS.DONE, String(it.error)); assertEq(it.vars.get('I', 0), 1000);
+    });
+
+    test('CALL lồng đúng 16 tầng được; tầng 17 ⇒ STACK_OVERFLOW', () => {
+      const chain = (depth) => {
+        const jobs = {};
+        for (let i = 0; i <= depth; i++) {
+          jobs[`J${i}`] = i < depth ? [`CALL JOB:J${i + 1}`, 'END'] : ['TIMER T=0.1', 'END'];
+        }
+        return jobs;
+      };
+      assertEq(C.INFORM.CALL_DEPTH_MAX, 16);
+      const ok = build(chain(16)); ok.it.update(DT);
+      assertEq(ok.it.status, STATUS.TIMER); assertEq(ok.it.callDepth, 16);
+      const bad = build(chain(17)); bad.it.update(DT);
+      assertEq(bad.it.errorCode, ERR.STACK_OVERFLOW);
+      const self = build({ R: ['CALL JOB:R'] }); self.it.update(DT);
+      assertEq(self.it.errorCode, ERR.STACK_OVERFLOW);
+    });
+
+    test('NO_JOB (start và CALL) · MOVE_FAILED · start() lại xoá mã lỗi', () => {
+      const a = new Interpreter({}, fakeHost());
+      a.start('KHONG_CO');
+      assertEq(a.status, STATUS.ERROR); assertEq(a.errorCode, ERR.NO_JOB);
+      const b = exec(['NOP', 'CALL JOB:GHOST']);
+      assertEq(b.it.errorCode, ERR.NO_JOB); assertEq(b.it.errorLine, 1);
+      const host = fakeHost(); host.startMove = () => false;
+      const c = exec(['MOVJ P001 VJ=10'], host);
+      assertEq(c.it.errorCode, ERR.MOVE_FAILED);
+      c.it.jobs.MAIN = parseProgram(['TIMER T=1']);
+      c.it.start('MAIN');
+      assertEq(c.it.errorCode, null); assertEq(c.it.errorLine, -1); assertEq(c.it.status, STATUS.RUNNING);
+    });
+
+    test('Trong ô: R1 bị LOOP_LIMIT ⇒ ghi alarm, KHÔNG chốt E-Stop, R2–R4 vẫn chạy chu trình', () => {
+      const sim = new Sim();
+      const r1 = sim.yrcs.R1;
+      r1.interp.jobs.R1 = parseProgram(['*L', 'JUMP *L']);
+      r1.start();
+      const before = sim.plc.alarms.length;
+      sim.step(DT);
+      assertEq(r1.status, STATUS.ERROR); assertEq(r1.interp.errorCode, ERR.LOOP_LIMIT); assertEq(r1.fault, null);
+      assertEq(sim.plc.alarms.length, before + 1);
+      assertTrue(/R1: LOOP_LIMIT/.test(sim.plc.alarms[sim.plc.alarms.length - 1].msg));
+      sim.io.set('DI_00', 1); sim.step(DT); sim.io.set('DI_00', 0);
+      sim.run(5);
+      assertTrue(sim.plc.running, `PLC ${sim.plc.state}`);
+      for (const id of ['R2', 'R3', 'R4']) {
+        assertTrue(sim.yrcs[id].status !== STATUS.ERROR, `${id} ${sim.yrcs[id].status}`);
+        assertTrue(sim.yrcs[id].out[3] || !sim.yrcs[id].isHome(), `${id} không chạy chu trình`);
+      }
+      assertEq(sim.zoneGuard.count, 0);
+    });
+
+    // ════════════════════════ 5. SPEED · UNTIL · điểm người dùng trên YRC ════════════════════════
+    section('SPEED · MOVL UNTIL · SET P### trên bộ điều khiển thật');
+
+    test('SPEED VJ= áp cho MOVJ không ghi VJ=; MOVJ ghi VJ= giữ nguyên; chưa SPEED thì dùng mặc định', () => {
+      const host = fakeHost();
+      const { it } = build({ MAIN: ['MOVJ P001', 'SPEED VJ=60.0', 'MOVJ P002', 'MOVJ P003 VJ=5', 'END'] }, host);
+      for (let i = 0; i < 6; i++) { it.update(DT); host.busy = false; }
+      assertEq(host.moves.map((m) => m.vj).join(), `${C.INFORM.DEFAULT_VJ},60,5`);
+    });
+
+    /** Chạy YRC tới khi job DONE / ERROR / PAUSED; gọi onStep mỗi bước. */
+    function runYrc(program, { id = 'R3', maxSec = 60, onStep = null } = {}) {
+      const sim = new Sim({ autoSpawn: false });
+      const y = new YRC(id, { cell: sim.cell, program });
+      y.start();
+      const stop = [STATUS.DONE, STATUS.ERROR, STATUS.PAUSED];
+      let steps = 0;
+      while (!stop.includes(y.status) && steps < maxSec / DT) {
+        y.step(DT); steps++;
+        if (onStep) onStep(y, steps);
+      }
+      return { y, steps };
+    }
+    const distMm = (y, name) => {
+      const f = y.getTcp(); const p = y.positions.get(name);
+      return Math.hypot(f.x / MM - p.x, f.y / MM - p.y, f.z / MM - p.z);
+    };
+
+    test('SPEED trên robot thật: MOVJ ở VJ=40 lâu hơn VJ=80', () => {
+      const a = runYrc(['SPEED VJ=40', 'MOVJ P010']);
+      const b = runYrc(['SPEED VJ=80', 'MOVJ P010']);
+      assertTrue(a.steps > b.steps * 1.4, `${a.steps} / ${b.steps}`);
+      assertTrue(distMm(a.y, 'P010') < 0.01 && distMm(b.y, 'P010') < 0.01);
+    });
+
+    test('MOVL UNTIL: dừng ngay khi IN# bật (≤ 1 bước), chạy lệnh kế; không bật thì đi hết đường', () => {
+      const prog = ['MOVL P020 V=100 UNTIL IN#(5)=ON', 'DOUT OT#(5) ON', 'TIMER T=0.5', 'END'];
+      let qAtStop = null; let moved = 0;
+      const hit = runYrc(prog, { onStep: (y, n) => {
+        if (n === 60) y.in[5] = true;
+        if (y.out[5] && !qAtStop) { qAtStop = y.q.slice(); moved = n; }
+      } });
+      assertTrue(moved <= 62, `dừng ở bước ${moved}`);
+      assertEq(JSON.stringify(hit.y.q), JSON.stringify(qAtStop), 'đứng yên sau khi dừng');
+      assertTrue(distMm(hit.y, 'P020') > 20, 'chưa tới đích');
+      const full = runYrc(prog);
+      assertTrue(distMm(full.y, 'P020') < 0.01, 'đi hết đường');
+      const skip = runYrc(['MOVL P020 V=100 UNTIL IN#(5)=OFF', 'END']);
+      assertTrue(skip.y.isHome(), 'điều kiện đã thoả: không chuyển động');
+    });
+
+    test('SET P100 P001 chép đúng toạ độ (< 0.001 mm), là bản sao; robot đi được tới P100 / P101', () => {
+      const { y } = runYrc(['SET P100 P022', 'SET P101 P100', 'MOVJ P101 VJ=60', 'END']);
+      assertEq(y.status, STATUS.DONE, String(y.interp.error));
+      const src = y.positions.get('P022');
+      for (const name of ['P100', 'P101']) {
+        const p = y.positions.get(name);
+        for (const k of ['x', 'y', 'z', 'rz']) assertNear(p[k], src[k], 0.001, `${name}.${k}`);
+        assertTrue(p !== src, 'phải là bản sao');
+      }
+      assertTrue(distMm(y, 'P101') < 0.01);
+      assertEq(y.posVersion, 2);
+    });
+
+    test('Điểm nhà máy không bị ghi: parser từ chối SET P001, YRC từ chối cả khi gọi thẳng host', () => {
+      let threw = '';
+      try { runYrc(['SET P100 P001', 'SET P001 P100']); } catch (e) { threw = e.message; }
+      assertTrue(/chỉ đọc/.test(threw), threw);
+      const { y } = runYrc(['NOP']);
+      const home = JSON.stringify(y.positions.get('P001'));
+      assertEq(y.interp.host.copyPosition('P001', 'P022'), false);
+      assertEq(JSON.stringify(y.positions.get('P001')), home);
+    });
+
+    test('NO_POSITION: dùng P100 trước khi SET chạy ⇒ mã NO_POSITION (không văng ngoại lệ)', () => {
+      const a = runYrc(['JUMP *U IF B000=0', 'SET P100 P001', '*U', 'MOVJ P100 VJ=10']);
+      assertEq(a.y.interp.errorCode, ERR.NO_POSITION); assertEq(a.y.interp.errorLine, 3); assertTrue(!!a.y.fault);
+      const b = runYrc(['JUMP *U IF B000=0', 'SET P100 P001', '*U', 'SET P101 P100']);
+      assertEq(b.y.interp.errorCode, ERR.NO_POSITION);
+    });
+
+    // ════════════════════════ 6. MOVC ════════════════════════
+    section('MOVC — nội suy cung tròn');
+
+    /** Tâm đường tròn qua 3 điểm, giải độc lập với circleThrough: hệ 3 phương trình tuyến tính (Cramer). */
+    function refCircle(p0, p1, p2) {
+      const v = (p) => [p.x, p.y, p.z];
+      const [a, b, c] = [v(p0), v(p1), v(p2)];
+      const d1 = b.map((x, i) => x - a[i]); const d2 = c.map((x, i) => x - a[i]);
+      const n = [d1[1] * d2[2] - d1[2] * d2[1], d1[2] * d2[0] - d1[0] * d2[2], d1[0] * d2[1] - d1[1] * d2[0]];
+      const sq = (u) => u[0] ** 2 + u[1] ** 2 + u[2] ** 2;
+      const M = [d1, d2, n];
+      const rhs = [sq(d1) / 2, sq(d2) / 2, 0];
+      const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+      const off = [0, 1, 2].map((k) => det(M.map((row, i) => row.map((x, j) => (j === k ? rhs[i] : x)))) / det(M));
+      const centre = off.map((x, i) => x + a[i]);
+      const nl = Math.sqrt(sq(n));
+      const normal = n.map((x) => x / nl);
+      const radius = Math.sqrt(sq(off));
+      /** Khoảng cách (m) từ điểm tới đường tròn. */
+      const distance = (p) => {
+        const d = v(p).map((x, i) => x - centre[i]);
+        const h = d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2];
+        return Math.hypot(Math.sqrt(Math.max(0, sq(d) - h * h)) - radius, h);
+      };
+      return { centre, radius, normal, distance };
+    }
+
+    test('MoveC trên cung NGHIÊNG trong không gian: 1000 mẫu (qua IK→FK) lệch < 0.05 mm; đủ cả cung > 180°', () => {
+      const cfg = C.ROBOTS.R4; const kin = getKin(cfg); const lim = limitsOf(cfg);
+      const P = (x, y, z) => ({ x: x * MM, y: y * MM, z: z * MM, yaw: Math.PI / 2 });
+      const sets = [
+        [P(520, 0, 120), P(480, 60, 170), P(420, 20, 140)],
+        [P(500, -40, 150), P(560, 0, 150), P(500, 40, 150)],
+        [P(450, 0, 100), P(500, 0, 220), P(550, 0, 100)],
+      ];
+      let worst = 0;
+      for (const [p0, p1, p2] of sets) {
+        const ref = refCircle(p0, p1, p2);
+        for (const [from, to] of [[p0, p1], [p1, p2], [p0, p2]]) {
+          const ik0 = kin.ik(from);
+          assertTrue(ik0.ok, `IK điểm đầu ${ik0.error}`);
+          const m = new MoveC(from, to, [p0, p1, p2], 0.05, (p, o) => kin.ik(p, o), ik0.q, C.INFORM.ARC_MIN_GAP);
+          assertTrue(m.valid && m.duration > 0);
+          const q = ik0.q.slice(); const pose = { x: 0, y: 0, z: 0, yaw: 0 }; let length = 0; let prev = null;
+          for (let i = 0; i <= 1000; i++) {
+            assertTrue(m.sampleQ((m.duration * i) / 1000, q), `IK ${m.lastError}`);
+            const f = kin.fk(q);
+            worst = Math.max(worst, ref.distance(f) / MM);
+            m.samplePose((m.duration * i) / 1000, pose);
+            if (prev) length += Math.hypot(pose.x - prev.x, pose.y - prev.y, pose.z - prev.z);
+            prev = { ...pose };
+          }
+          assertNear(length / MM, m.length / MM, 0.01, 'chiều dài cung');
+          const end = kin.fk(q);
+          assertTrue(Math.hypot(end.x - to.x, end.y - to.y, end.z - to.z) / MM < 0.001, 'đúng điểm cuối');
+          // Lấy mẫu theo bước mô phỏng thật để kiểm bước khớp.
+          const q2 = ik0.q.slice(); let last = ik0.q.slice(); const maxStep = maxJointStep(lim, DT);
+          for (let t = DT; t < m.duration + DT; t += DT) {
+            assertTrue(m.sampleQ(Math.min(t, m.duration), q2));
+            q2.forEach((x, k) => assertTrue(Math.abs(x - last[k]) <= maxStep[k] + 1e-9, `J${k + 1} nhảy`));
+            last = q2.slice();
+          }
+        }
+        // p0 → p2 phải ĐI QUA p1 (đúng chiều, kể cả khi cung dài hơn nửa vòng).
+        const full = new MoveC(p0, p2, [p0, p1, p2], 0.05, (p, o) => kin.ik(p, o));
+        let near = Infinity;
+        for (let i = 0; i <= 4000; i++) {
+          const s = full.samplePose((full.duration * i) / 4000);
+          near = Math.min(near, Math.hypot(s.x - p1.x, s.y - p1.y, s.z - p1.z));
+        }
+        assertTrue(near / MM < 0.1, `không đi qua điểm giữa: ${near / MM} mm`);
+      }
+      assertTrue(worst < 0.05, `lệch lớn nhất ${worst} mm`);
+    });
+
+    test('circleThrough: trùng / thẳng hàng / quá gần ⇒ null (không NaN)', () => {
+      const P = (x, y, z) => ({ x, y, z });
+      const gap = C.INFORM.ARC_MIN_GAP;
+      assertEq(circleThrough(P(0, 0, 0), P(0, 0, 0), P(0.1, 0, 0), gap), null);
+      assertEq(circleThrough(P(0, 0, 0), P(0.05, 0, 0), P(0.1, 0, 0), gap), null);
+      assertEq(circleThrough(P(0, 0, 0), P(0.05, 0.0001, 0), P(0.1, 0, 0), gap), null);
+      assertEq(circleThrough(P(0, 0, 0), P(0.1, 0.05, 0), P(0, 0, 0), gap), null);
+      const ok = circleThrough(P(0.1, 0, 0), P(0, 0.1, 0), P(-0.1, 0, 0), gap);
+      assertNear(ok.r, 0.1, 1e-12); assertNear(Math.hypot(...ok.c), 0, 1e-12);
+    });
+
+    // 4 góc contour của R3 nằm trên đường tròn tâm Ô3 ⇒ dùng chính các điểm nhà máy làm cung.
+    const ARC_JOB = ['MOVL P020 V=300', 'MOVL P021 V=150',
+      'MOVC P022 V=10', 'MOVC P032 V=10', 'MOVC P042 V=10', 'MOVC P052 V=10', 'END'];
+
+    test('MOVC trên YRC (R3): ≥ 1000 bước trên cung, TCP lệch đường tròn < 0.05 mm, |Δq| ≤ maxJointStep mọi bước', () => {
+      const pos = buildPositions('R3');
+      const p = (id) => positionToPose(pos.get(id));
+      const ref = refCircle(p('P022'), p('P032'), p('P042'));
+      assertTrue(ref.distance(p('P052')) / MM < 0.001, '4 góc phải đồng viên');
+      let prev = null; let onArc = 0; let worst = 0; let worstStep = 0; const visited = new Set();
+      const { y } = runYrc(ARC_JOB, { onStep: (r) => {
+        const maxStep = maxJointStep(r.lim, DT);
+        if (prev) r.q.forEach((x, k) => { worstStep = Math.max(worstStep, Math.abs(x - prev[k]) / maxStep[k]); });
+        prev = r.q.slice();
+        if (r.currentLine >= 3 && r.currentLine <= 5 && r.interp.status === STATUS.RUNNING) {
+          onArc++;
+          const f = r.getTcp();
+          worst = Math.max(worst, ref.distance(f) / MM);
+        }
+        for (const id of ['P032', 'P042', 'P052']) if (distMm(r, id) < 0.05) visited.add(id);
+      } });
+      assertEq(y.status, STATUS.DONE, String(y.interp.error || y.fault));
+      assertTrue(onArc >= 1000, `${onArc} mẫu`);
+      assertTrue(worst < 0.05, `lệch ${worst} mm`);
+      assertTrue(worstStep <= 1.001, `bước khớp ${worstStep}`);
+      assertEq(visited.size, 3, [...visited].join());
+      assertTrue(distMm(y, 'P052') < 0.01);
+    });
+
+    test('MOVC lỗi lúc chạy ⇒ MOVE_FAILED: 3 điểm thẳng hàng; TCP không ở điểm đầu cung', () => {
+      const line = runYrc(['MOVL P022 V=300', 'MOVC P022 V=50', 'MOVC P021 V=50', 'MOVC P020 V=50']);
+      assertEq(line.y.interp.errorCode, ERR.MOVE_FAILED);
+      assertTrue(/thẳng hàng/.test(line.y.fault), line.y.fault);
+      // Nhãn / IF cắt nhóm MOVC nên job không thể nhảy vào giữa nhóm; chốt chặn lúc chạy được thử bằng cách gọi thẳng.
+      const { y } = runYrc(['NOP']);
+      const arcNode = parseProgram(['MOVC P022 V=50', 'MOVC P032 V=50', 'MOVC P042 V=50']).nodes[1];
+      assertEq(y.interp.host.startMove(arcNode), false);
+      assertTrue(/điểm đầu cung/.test(y.fault), y.fault);
+      assertTrue(y.isHome(), 'không được chuyển động');
+    });
+
+    // ════════════════════════ 7. Tích hợp: JBI, UI, hồi quy ════════════════════════
+    section('Tích hợp: .JBI · tab INFORM · job gốc');
+
+    test('Job dùng lệnh mới xuất → nạp .JBI giữ đúng chuỗi lệnh (gồm MOVC, UNTIL)', () => {
+      const lines = ['SPEED VJ=40', 'MOVJ P001', ...ARC_JOB.slice(0, -1), 'MOVL P020 V=50 UNTIL IN#(5)=ON',
+        'IF (I000<4) THEN', 'PULSE OT#(5) T=1.00', 'ENDIF', 'RET IF B000=1'];
+      const r = importJbi(exportJbi({ name: 'T15', lines, positions: buildPositions('R3') }));
+      assertTrue(r.ok, JSON.stringify(r.errors));
+      assertEq(r.lines.join('\n'), lines.join('\n'));
+    });
+
+    test('Tab INFORM: vùng biến B/I/D hiển thị đúng, đổi loại/robot đúng; P100 xuất hiện trong bảng sau SET', () => {
+      const sim = new Sim({ autoSpawn: false });
+      const fx = document.getElementById('fx');
+      fx.replaceChildren();
+      const tab = new TabInform(fx, sim);
+      tab.onShow();
+      const panel = tab.varPanel;
+      assertEq(panel.cells.length, 100);
+      sim.yrcs.R1.vars.set('B', 7, 42);
+      sim.yrcs.R1.vars.set('D', 99, -123456);
+      tab.update();
+      assertEq(panel.cells[7].name.textContent, 'B007'); assertEq(panel.cells[7].value.textContent, '42');
+      assertTrue(panel.cells[7].cell.classList.contains('set'));
+      panel.buttons[2].click();
+      assertEq(panel.cells[99].name.textContent, 'D099'); assertEq(panel.cells[99].value.textContent, '-123456');
+      tab.select('R2'); tab.update();
+      assertEq(panel.cells[99].value.textContent, '0', 'biến riêng từng robot');
+      assertTrue(/\$TIMEOUT=OFF · SPEED VJ=25\.0/.test(panel.info.textContent), panel.info.textContent);
+      assertTrue(!tab.posRows.has('P100'));
+      sim.yrcs.R2.interp.host.copyPosition('P100', 'P001');
+      tab.update();
+      assertTrue(tab.posRows.has('P100'));
+      for (let i = 0; i < 50; i++) { tab.select(`R${(i % 4) + 1}`); tab.update(); }
+      assertEq(fx.querySelectorAll('.var-cell').length, 100, 'không nhân đôi DOM');
+      tab.onHide();
+      assertEq(['R1', 'R2', 'R3', 'R4'].reduce((s, id) => s + sim.yrcs[id].interp.events.count('exec'), 0), 0);
+    });
+
+    test('Hồi quy: AUTO DEMO 120 s mô phỏng với 4 job gốc — có chu kỳ, 0 vi phạm vùng, không lỗi thông dịch', () => {
+      const sim = new Sim({ seed: 42 });
+      sim.demo.setEnabled(true);
+      sim.run(120);
+      for (const id of C.ROBOT_IDS) {
+        assertEq(sim.yrcs[id].interp.errorCode, null, id);
+        assertEq(sim.yrcs[id].fault, null, id);
+      }
+      assertEq(sim.zoneGuard.count, 0);
+      assertTrue(sim.plc.cycles >= 8, `chu kỳ ${sim.plc.cycles}`);
+    });
+
+    test('Kiến trúc: tệp mới ≤ 400 dòng, control/ + kinematics/ không import ui/scene/robots/three, không đồng hồ hệ thống', async () => {
+      for (const f of ['control/inform/parser.js', 'control/inform/interpreter.js', 'control/inform/conditions.js',
+        'control/inform/variables.js', 'kinematics/trajectory.js', 'control/yrc.js', 'ui/varPanel.js', 'ui/tabInform.js']) {
+        const src = await (await fetch(`../js/${f}`)).text();
+        assertTrue(src.split('\n').length <= 400, `${f}: ${src.split('\n').length} dòng`);
+        assertTrue(!/innerHTML/.test(src), f);
+        if (!f.startsWith('ui/')) {
+          assertTrue(!/from ['"][^'"]*(\/ui\/|\/scene\/|\/robots\/|three)/.test(src), `${f} import sai lớp`);
+          const code = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');   // chỉ quét mã, bỏ chú thích
+          assertTrue(!/Date\.now|setTimeout|performance\.now|localStorage/.test(code), `${f} dùng thời gian/lưu trữ hệ thống`);
+        }
+      }
+    });
+
+    run();
+  </script>
+</body>
+</html>

@@ -26,7 +26,14 @@ export function allServoOn(yrcs) {
   return ROBOT_IDS.every((id) => yrcs[id].servoOn);
 }
 
-/** Được phép Start mới (không phải tiếp tục sau E-Stop): không E-Stop, không báo động, servo ON, robot ở HOME. */
+/** Được phép Start mới (không phải tiếp tục sau E-Stop): không E-Stop, không báo động, servo ON, robot ở HOME, tool rỗng. */
 export function canStart({ io, yrcs, alarm }) {
-  return io.get('DI_02') === 1 && !alarm && allServoOn(yrcs) && allHome(yrcs);
+  return io.get('DI_02') === 1 && !alarm && allServoOn(yrcs) && allHome(yrcs) && !anyHolding(yrcs);
+}
+
+/** Lý do START mới bị chặn (để ghi lịch sử cảnh báo). */
+export function startBlockReason(yrcs) {
+  if (!allServoOn(yrcs)) return 'START bị chặn: servo đang OFF';
+  if (anyHolding(yrcs)) return 'START bị chặn: tool đang giữ vật (TEACH → IN/OUT để nhả)';
+  return 'START bị chặn: robot chưa ở HOME';
 }

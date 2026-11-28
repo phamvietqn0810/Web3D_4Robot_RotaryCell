@@ -59,6 +59,52 @@ export const UDP = deepFreeze({
   JOG_LINEAR_SPEED: 0.10,         // m/s — tốc độ MOVL mặc định của lệnh di chuyển tay
 });
 
+/** Bộ thông dịch INFORM (CLAUDE.md §6.4.1). */
+export const INFORM = deepFreeze({
+  MAX_INSTR_PER_STEP: 2000,   // số lệnh không tốn thời gian tối đa trong một bước SIM_DT (chống treo)
+  CALL_DEPTH_MAX: 16,         // số tầng CALL lồng nhau tối đa
+  VAR_COUNT: 100,             // số biến mỗi loại B / I / D của mỗi robot (000…099)
+  DEFAULT_VJ: 25,             // % — tốc độ MOVJ không ghi VJ= khi job chưa chạy SPEED VJ=
+  ARC_MIN_GAP: 0.0005,        // m — 3 điểm MOVC gần trùng / gần thẳng hàng hơn mức này thì không dựng được cung
+  ARC_START_TOL: 0.0001,      // m — TCP phải đang ở điểm đầu của đoạn cung MOVC
+});
+
+/** Dạy điểm & Teach Pendant (Giai đoạn 2). */
+export const TEACH = deepFreeze({
+  USER_P_RANGE: [100, 199],   // P### người dùng được ghi; P001–P099 là điểm nhà máy chỉ đọc
+  FRAME_MIN_MM: 5,            // User Frame: ORG–XX' ngắn hơn, hoặc XY' cách đường ORG–XX' ít hơn ⇒ lỗi
+  MAX_TCP_SPEED_MM_S: 250,    // giới hạn tốc độ TCP ở TEACH (như chế độ T1)
+  ENABLE_LATCH_TIMEOUT_S: 60, // s mô phỏng không thao tác ⇒ 🔒 Giữ Enable tự nhả
+  DOUBLE_SHIFT_MS: 300,       // ms THỰC giữa hai lần nhấn Shift ⇒ "bóp mạnh"
+  INCH: { linear_mm: 0.1, angle_deg: 0.1 },     // mỗi lần bấm ở cấp INCH (J3 SCARA dùng linear_mm)
+  // Tốc độ tay theo cấp: Descartes (mm/s) · quay Rz (°/s) · khớp quay (°/s) · khớp tịnh tiến J3 SCARA (mm/s).
+  // FAST = giữ phím HIGH SPEED. Mọi chuyển động còn bị kẹp theo MAX_TCP_SPEED_MM_S.
+  SPEED: {
+    LOW: { linear_mm_s: 20, yaw_deg_s: 10, joint_deg_s: 5, slide_mm_s: 10 },
+    MED: { linear_mm_s: 80, yaw_deg_s: 30, joint_deg_s: 20, slide_mm_s: 40 },
+    HIGH: { linear_mm_s: 200, yaw_deg_s: 60, joint_deg_s: 45, slide_mm_s: 100 },
+    FAST: { linear_mm_s: 250, yaw_deg_s: 90, joint_deg_s: 90, slide_mm_s: 200 },
+  },
+  CART_JOINT_FRAC: 0.5,       // jog Descartes: không khớp nào vượt tỉ lệ này của tốc độ tối đa (gần kỳ dị ⇒ TCP chậm lại)
+  CONFIG_TOL: 1e-6,           // rad / m — khớp phải trùng nghiệm IK (khuỷu & tool-down) mới được jog Descartes
+  STORAGE_KEY: 'rotary-cell.teach.v1',  // khoá lưu dữ liệu dạy trong trình duyệt (adapter tạo ở main.js)
+  VERTICAL_TOL: 1e-6,         // — thành phần ngang của trục tool; lớn hơn ⇒ tool nghiêng, không dạy điểm được
+  JBI_SAME_TOL: 0.001,        // mm / ° — nạp .JBI: vị trí lệch ≤ mức này coi là trùng điểm đã có (tệp ghi 3 chữ số lẻ)
+});
+
+/** Bảng công tắc / đèn ảo cho bài tập (Control Panel Hình 14 Bài 1): tên trên bảng ↔ chỉ số IN# / OT#. */
+export const PANEL_IO = deepFreeze({
+  IN: { I4: 5, I5: 6, I6: 7, I7: 8 },
+  OUT: { Q4: 5, Q5: 6, Q6: 7, Q7: 8 },
+});
+
+/** Cấp / dọn vật khi chạy thử job người dùng. */
+export const SANDBOX = deepFreeze({
+  NG_SWITCH: 'I7',            // công tắc quyết định thân cấp tại P1 là NG (MAIN-22B)
+  CLEAR_DIST: 0.12,           // m — tự cấp vật chỉ sau khi TCP đã rời điểm cấp xa hơn mức này (không đè vật đang giữ)
+  LESSON_MAX: 3,              // số "bài học" thả sai chỗ gần nhất còn hiển thị
+});
+
 export const NG_RATE = 0.15;
 
 // ───────────────────────── 4.2 Mâm xoay & 4 trạm ─────────────────────────
@@ -259,6 +305,7 @@ export const PALETTE = deepFreeze({
   zones: { Z1: '#ff7a1a', Z2: '#00c2d1', Z3: '#ff4fa3', Z4: '#3ddc84' },
   marker: '#3ddc84',
   markerHome: '#ffcc00',
+  highlight: '#ffd400',     // khâu được tô sáng ở tab Nguyên lý
   body: '#c8ced6',
   lid: '#2a7fff',
   carton: '#b98b5e',

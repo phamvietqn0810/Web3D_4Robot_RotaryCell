@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="css/theme.css">
   <link rel="stylesheet" href="css/layout.css">
   <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/pendant.css">
   <script type="importmap">
   {
     "imports": {
@@ -35,6 +36,8 @@
       </div>
     </div>
     <div class="header-right">
+      <button type="button" class="chip hd-btn" id="hd-pendant" title="Mở / đóng Teach Pendant ảo (P)">TEACH PENDANT</button>
+      <button type="button" class="chip hd-btn active" id="hd-scada" aria-controls="scada-panel" title="Ẩn / hiện bảng SCADA/HMI bên phải">SCADA</button>
       <span class="chip" id="hd-plc">PLC IDLE</span>
       <span class="chip" id="hd-udp">UDP 4/4</span>
       <span class="chip" id="hd-mode">AUTO</span>
@@ -47,6 +50,8 @@
       <canvas id="scene-canvas"></canvas>
       <pre id="debug-panel" hidden></pre>
     </section>
+
+    <button type="button" id="panel-edge" aria-controls="scada-panel">❯</button>
 
     <aside id="scada-panel" aria-label="Bảng SCADA">
       <div class="panel-title">SCADA / HMI</div>
@@ -81,6 +86,9 @@
         <tr><td>R T Y U G</td><td>Chạy tay job R1 / R2 / R3 / R4 / cả 4 (khi PLC IDLE)</td></tr>
         <tr><td>Shift + 1…4</td><td>Đặt sẵn vật tại trạm S1…S4</td></tr>
         <tr><td>Z · D</td><td>Vùng AABB + marker TCP · bảng debug</td></tr>
+        <tr><td>P</td><td>Mở / đóng Teach Pendant (đóng = gạt về REMOTE)</td></tr>
+        <tr><td>Shift</td><td>Pendant ở TEACH: Enable Switch nấc giữa · Shift+Ctrl / bấm đúp Shift = bóp mạnh</td></tr>
+        <tr><td>Z/A … N/H</td><td>Pendant có focus (TEACH): trục 1…6 −/+ · Space HIGH SPEED · , . SLOW / FAST</td></tr>
         <tr><td>H · Esc</td><td>Bật/tắt bảng này</td></tr>
       </table>
       <p>E-STOP chỉ nhả bằng E rồi RESET (C), sau đó START để chạy tiếp từ đúng chỗ dừng.</p>

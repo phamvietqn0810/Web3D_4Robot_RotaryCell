@@ -15,10 +15,31 @@ body {
 }
 
 #app-main {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--panel-w);
   min-height: 0;
 }
+
+/* Thu gọn bảng SCADA: chỉ ẩn bằng CSS (node vẫn còn), vùng 3D chiếm trọn chiều ngang */
+#app-main.panel-collapsed { grid-template-columns: minmax(0, 1fr) 0; }
+#app-main.panel-collapsed #scada-panel { display: none; }
+
+/* Nút gạt bám mép trái panel; khi đã ẩn thì nằm ở mép phải vùng 3D */
+#panel-edge {
+  position: absolute; top: 50%; right: var(--panel-w); z-index: 15;
+  width: 16px; height: 64px; margin-top: -32px; padding: 0;
+  font: 700 12px var(--font-ui); color: var(--accent);
+  background: var(--bg-2); border: 1px solid var(--line); border-right: 0; border-radius: 5px 0 0 5px;
+  cursor: pointer;
+}
+#panel-edge:hover { color: var(--bg-0); background: var(--accent); border-color: var(--accent); }
+#app-main.panel-collapsed #panel-edge { right: 0; }
+
+/* Chip bật/tắt trên header */
+.hd-btn { font-family: var(--font-ui); cursor: pointer; }
+.hd-btn:hover { border-color: var(--accent); }
+.hd-btn.active { color: var(--bg-0); background: var(--accent); border-color: var(--accent); }
 
 #viewport {
   position: relative;

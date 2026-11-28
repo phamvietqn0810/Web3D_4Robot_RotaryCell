@@ -9,7 +9,7 @@
 //     RELEASE hạ DO_10…13; chờ cả 4 robot hạ OT#(3) → hết một chu kỳ
 import { ROBOT_IDS, OUTFEED } from '../config.js';
 import { computeWork, leadAtP1 } from './workFlags.js';
-import { canIndex, canStart, allServoOn } from './interlocks.js';
+import { canIndex, canStart, startBlockReason } from './interlocks.js';
 
 export const PLC_STATE = Object.freeze({ IDLE: 'IDLE', RUN: 'RUN', STOPPING: 'STOPPING', ESTOP: 'ESTOP' });
 export const PHASE = Object.freeze({ SETUP: 'SETUP', WORK: 'WORK', INDEX: 'INDEX', RELEASE: 'RELEASE' });
@@ -34,7 +34,9 @@ export class PLC {
     this.state = PLC_STATE.IDLE;
     this.phase = PHASE.SETUP;
     this.frozen = false;          // đóng băng chuyển động (sau E-Stop cho tới khi Start lại)
-    this.alarm = null;            // báo động chốt (ZONE VIOLATION…); xóa bằng RESET
+    this.remote = true;           // khoá chế độ của Pendant ở REMOTE; false (TEACH/PLAY) ⇒ PLC không được START
+    this._estopOutsideCycle = false;   // E-Stop xảy ra khi đang TEACH/PLAY: không có chu kỳ dở để "chạy tiếp"
+    this.alarm = null;           // báo động chốt (ZONE VIOLATION…); xóa bằng RESET
     this.blockReason = null;      // lý do SETUP đang chờ
     this.alarms = [];             // lịch sử báo động { t, msg }
     this.cycles = 0;              // số chu kỳ index hoàn tất
@@ -67,6 +69,7 @@ export class PLC {
   }
 
   _enterEstop() {
+    if (this.state !== PLC_STATE.ESTOP) this._estopOutsideCycle = !this.remote;
     this.state = PLC_STATE.ESTOP;
     this.frozen = true;
     for (const id of ROBOT_IDS) this.yrcs[id].hold();
@@ -124,6 +127,11 @@ export class PLC {
     if (io.get('DI_02') === 1 && io.rose('DI_03')) {
       this.alarm = null;
       this.state = PLC_STATE.IDLE;
+      // E-Stop lúc đang dạy: bỏ đóng băng để Pendant jog tiếp được; START sau đó vẫn kiểm HOME như bình thường.
+      if (this._estopOutsideCycle) {
+        this.frozen = false;
+        for (const id of ROBOT_IDS) this.yrcs[id].resume();
+      }
     }
   }
 
@@ -131,15 +139,17 @@ export class PLC {
 
   _operatorScan() {
     const io = this.io;
-    if (this.state === PLC_STATE.IDLE && io.rose('DI_00') && io.get('DI_04') === 1) {
-      const resume = this.frozen;           // tiếp tục sau E-Stop: không cần HOME
+    if (this.state === PLC_STATE.IDLE && io.rose('DI_00') && !this.remote) {
+      this.logAlarm('START bị chặn: Pendant đang ở TEACH/PLAY — gạt về REMOTE');
+    } else if (this.state === PLC_STATE.IDLE && io.rose('DI_00') && io.get('DI_04') === 1) {
+      const resume = this.frozen;          // tiếp tục sau E-Stop: không cần HOME
       if (resume || canStart({ io, yrcs: this.yrcs, alarm: this.alarm })) {
         this.state = PLC_STATE.RUN;
         this.frozen = false;
         if (resume) for (const id of ROBOT_IDS) this.yrcs[id].resume();
         else this._cycleStart = this.time;
       } else if (!this.alarm) {
-        this.logAlarm(allServoOn(this.yrcs) ? 'START bị chặn: robot chưa ở HOME' : 'START bị chặn: servo đang OFF');
+        this.logAlarm(startBlockReason(this.yrcs));
       }
     }
     if (this.state === PLC_STATE.RUN && io.rose('DI_01')) this.state = PLC_STATE.STOPPING;

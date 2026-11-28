@@ -2,7 +2,7 @@
 // Mọi link/khớp là con của `zUp` nên đại số FK viết thẳng bằng Z-up, không phải nghĩ tới Y-up.
 // Mesh chỉ ĐỌC góc khớp (setJoints) — không chứa logic điều khiển.
 import * as THREE from 'three';
-import { ROBOTS, robotBase as baseOf } from '../config.js';
+import { ROBOTS, PALETTE, robotBase as baseOf } from '../config.js';
 import { yawRtoT } from '../utils/coords.js';
 import { getKin } from '../kinematics/robotKin.js';
 import { violation } from '../kinematics/limits.js';
@@ -20,6 +20,30 @@ export function getMat(color, metalness = 0.45, roughness = 0.45) {
     matCache.set(key, m);
   }
   return m;
+}
+
+let highlightMat = null;
+
+/** Vật liệu tô sáng dùng chung (chỉ tạo khi cần). Không sửa vật liệu gốc vì chúng được chia sẻ giữa các robot. */
+export function getHighlightMat() {
+  if (!highlightMat) {
+    highlightMat = new THREE.MeshStandardMaterial({
+      color: PALETTE.highlight, emissive: PALETTE.highlight, emissiveIntensity: 0.55, metalness: 0.2, roughness: 0.5,
+    });
+  }
+  return highlightMat;
+}
+
+/** Mọi mesh thuộc `root` (đệ quy), bỏ qua các nhánh trong `stops`. */
+export function meshesUnder(root, stops = []) {
+  const out = [];
+  const walk = (o) => {
+    if (stops.includes(o)) return;
+    if (o.isMesh && o.material.isMeshStandardMaterial) out.push(o);
+    for (const c of o.children) walk(c);
+  };
+  walk(root);
+  return out;
 }
 
 function shadowed(mesh) {
@@ -106,6 +130,9 @@ export class RobotBase {
     this.anchor = new THREE.Object3D();      // điểm giữ vật: trục Y (lên) của vật ngược chiều tool
     this.anchor.name = `${id}:anchor`;
     this.tool = null;
+    this._links = null;                       // mesh theo từng khớp (tính khi cần tô sáng)
+    this._lit = 0;                            // khớp đang tô sáng (0 = không)
+    this._litMeshes = [];
     this._fk = this.kin.fk(this.q);
 
     this._build();                           // lớp con dựng link + gắn toolMount
@@ -135,6 +162,23 @@ export class RobotBase {
     this.tcpMarker.renderOrder = 6;
     this.tcpMarker.visible = false;
     this.tcpObject.add(this.tcpMarker);
+  }
+
+  /** Lớp con: mảng (theo J1…Jn) các mesh của khâu chuyển động trực tiếp theo khớp đó. */
+  _jointLinks() { throw new Error('_jointLinks chưa cài đặt'); }
+
+  /** Tô sáng khâu của khớp `n` (1…dof); 0 = bỏ tô. Chỉ đổi vật liệu mesh, không đụng góc khớp. */
+  highlightJoint(n) {
+    if (n === this._lit) return;
+    for (const [mesh, mat] of this._litMeshes) mesh.material = mat;
+    this._litMeshes = [];
+    this._lit = n;
+    if (!n) return;
+    if (!this._links) this._links = this._jointLinks();
+    for (const mesh of this._links[n - 1] || []) {
+      this._litMeshes.push([mesh, mesh.material]);
+      mesh.material = getHighlightMat();
+    }
   }
 
   /** Marker TCP đỏ (debug). */

@@ -55,7 +55,7 @@ export class CellModel {
     this._tool = {};                                           // tool → id vật đang giữ
     this._bin = [];                                            // id thân trong thùng phế (cũ → mới)
     this._lidAtMagazine = null;
-    this.stats = { spawned: 0, lids: 0, ngBinned: 0, okPacked: 0, cartonsSpawned: 0, cartonsShipped: 0 };
+    this.stats = { spawned: 0, lids: 0, ngBinned: 0, okPacked: 0, cartonsSpawned: 0, cartonsShipped: 0, discarded: 0 };
   }
 
   _id(prefix) {
@@ -258,9 +258,10 @@ export class CellModel {
     this.events.emit('productRemoved', p);
   }
 
-  /** Chỉ dùng khi debug/test: bỏ vật bất kể trạng thái. */
+  /** Bỏ vật bất kể trạng thái (debug/test, dọn khi chạy thử, thả sai chỗ). Thân bị bỏ được đếm vào `discarded`. */
   debugDiscard(id) {
     const p = this.get(id);
+    if (p.kind === 'body' && p.owner.kind !== OWNER.IN_BIN) this.stats.discarded++;   // thân trong thùng phế đã đếm NG
     this._release(p);
     p.owner = { kind: OWNER.GONE, reason: 'debug' };
     this._remove(p);

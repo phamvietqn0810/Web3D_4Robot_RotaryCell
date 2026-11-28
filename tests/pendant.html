@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Teach Pendant ảo — vận hành tay (Task 16)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fixture { position: absolute; left: -9999px; top: 0; width: 946px; height: 692px; }
+  </style>
+  <link rel="stylesheet" href="../css/pendant.css">
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 16 — Teach Pendant: Model headless + cửa sổ (DOM thật, không dựng cảnh 3D)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fixture"></div>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { MODE, COORDS, SPEEDS } from '../js/control/teach/pendantModel.js';
+    import { ENABLE } from '../js/control/teach/enableSwitch.js';
+    import { CMD, SERVICE, packI32 } from '../js/control/udpProtocol.js';
+    import { Pendant } from '../js/ui/pendant/pendant.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { MM, DEG, angleDiff } from '../js/utils/math.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+    const MAX_V = C.TEACH.MAX_TCP_SPEED_MM_S;
+    let clock = 0;
+    /** Mốc thời gian thực giả cho Shift — các lần nhấn cách xa nhau (không bị coi là bấm đúp). */
+    const later = () => (clock += 10000);
+
+    const steps = (sim, n) => { for (let i = 0; i < n; i++) sim.step(DT); };
+    const seconds = (sim, s) => steps(sim, Math.round(s / DT));
+    const holdShift = (p) => p.enableKey(true, later());
+
+    /** Sim mới, Pendant ở TEACH, đã SERVO ON READY (mặc định đang giữ Shift). */
+    function teach(id = 'R2', coord = 'JOINT', speed = 'LOW', { shift = true } = {}) {
+      const sim = new Sim();
+      const p = sim.pendant;
+      p.setRobot(id);
+      const r = p.setMode('TEACH');
+      assertTrue(r.ok, r.reason);
+      p.setCoord(coord); p.setSpeed(speed); p.servoOnReady();
+      if (shift) holdShift(p);
+      return { sim, p, y: sim.yrcs[id] };
+    }
+    function press(p, axis, dir) {
+      const r = p.pressAxis(axis, dir);
+      assertTrue(r.ok, `pressAxis(${axis}, ${dir}): ${r.reason}`);
+    }
+    function jog(sim, p, axis, dir, n) {
+      press(p, axis, dir); steps(sim, n); p.releaseAxis(axis, dir); steps(sim, 1);
+    }
+    const mmPose = (y) => { const t = y.getTcp(); return { x: t.x / MM, y: t.y / MM, z: t.z / MM, rz: t.yaw / DEG }; };
+    const delta = (a, b) => ({ x: b.x - a.x, y: b.y - a.y, z: b.z - a.z, rz: angleDiff(b.rz * DEG, a.rz * DEG) / DEG });
+    function assertDelta(d, want, label) {
+      for (const k of ['x', 'y', 'z']) assertNear(d[k], want[k] || 0, 0.01, `${label} Δ${k} (mm)`);
+      assertNear(d.rz, want.rz || 0, 0.01, `${label} ΔRz (°)`);
+    }
+    /** Đặt thẳng khớp theo pose (dựng tình huống test, không phải jog). */
+    function teleport(y, patch) {
+      const t = { ...y.getTcp(), ...patch };
+      const r = y.kin.ik(t, { ok: false, error: null, q: y.q.slice() });
+      assertTrue(r.ok, `teleport ${y.id}: ${r.error}`);
+      for (let i = 0; i < y.q.length; i++) y.q[i] = r.q[i];
+    }
+    /** User Frame θ (độ) quanh gốc TCP hiện tại. */
+    function setUserFrame(p, y, thetaDeg) {
+      const t = y.getTcp(); const th = thetaDeg * DEG;
+      p.frames.setPoint(y.id, 'ORG', t);
+      p.frames.setPoint(y.id, 'XX', { x: t.x + 0.1 * Math.cos(th), y: t.y + 0.1 * Math.sin(th), z: t.z });
+      p.frames.setPoint(y.id, 'XY', { x: t.x - 0.1 * Math.sin(th), y: t.y + 0.1 * Math.cos(th), z: t.z });
+      assertTrue(p.frames.build(y.id).ok);
+    }
+    const sameQ = (a, b) => a.every((v, i) => v === b[i]);
+    /** Bước từng SIM_DT, ghi tốc độ TCP lớn nhất (mm/s) và kiểm không khớp nào nhảy quá tốc độ tối đa. */
+    function watch(sim, y, n) {
+      let vmax = 0;
+      for (let i = 0; i < n; i++) {
+        const q0 = y.q.slice(); const a = y.getTcp();
+        sim.step(DT);
+        const b = y.getTcp();
+        vmax = Math.max(vmax, Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z) / MM / DT);
+        y.q.forEach((v, j) => assertTrue(Math.abs(v - q0[j]) <= y.lim.maxSpeed[j] * DT + 1e-9,
+          `${y.id} J${j + 1} nhảy ${((v - q0[j]) / DEG).toFixed(3)}° trong một bước`));
+      }
+      return vmax;
+    }
+
+    // ───────────────────────── 1. Jog Descartes ─────────────────────────
+    section('1 · Jog BASE / TOOL / USER đúng khoảng cách và hướng');
+    const c30 = 10 * Math.cos(30 * DEG);
+    const s30 = 10 * Math.sin(30 * DEG);
+    const CASES = {
+      BASE: [{ x: 10 }, { y: 10 }, { z: 10 }, { rz: 5 }],
+      TOOL: [{ x: c30, y: s30 }, { x: s30, y: -c30 }, { z: -10 }, { rz: -5 }],
+      USER: [{ x: c30, y: s30 }, { x: -s30, y: c30 }, { z: 10 }, { rz: 5 }],
+    };
+    for (const coord of Object.keys(CASES)) {
+      test(`${coord}: X/Y/Z ± 10 mm, Rz ± 5° trên cả 4 robot (sai số < 0.01 mm / 0.01°)${coord === 'BASE' ? '' : ' — khung xoay 30°'}`, () => {
+        for (const id of IDS) {
+          for (const [k, axis] of [0, 1, 2, 5].entries()) {
+            for (const dir of [1, -1]) {
+              const { sim, p, y } = teach(id, coord, 'LOW');
+              if (coord === 'TOOL') teleport(y, { yaw: 30 * DEG });
+              if (coord === 'USER') setUserFrame(p, y, 30);
+              const a = mmPose(y);
+              jog(sim, p, axis, dir, 60);                     // LOW: 20 mm/s · 10°/s trong 0.5 s
+              const want = Object.fromEntries(Object.entries(CASES[coord][k]).map(([n, v]) => [n, v * dir]));
+              assertDelta(delta(a, mmPose(y)), want, `${id} ${coord} trục ${axis} ${dir > 0 ? '+' : '−'}`);
+              assertEq(sim.zoneGuard.count, 0);
+            }
+          }
+        }
+      });
+    }
+    test('đi thẳng: mọi mẫu giữa đường nằm trên đường thẳng X_BF', () => {
+      const { sim, p, y } = teach('R4', 'BASE', 'MED');
+      const a = mmPose(y);
+      press(p, 0, 1);
+      for (let i = 0; i < 60; i++) { sim.step(DT); const d = delta(a, mmPose(y)); assertDelta(d, { x: d.x }, `mẫu ${i}`); }
+      assertNear(delta(a, mmPose(y)).x, 40, 0.01);
+    });
+    test('giữ đồng thời X+ và Y+: đi chéo 45° với đúng tốc độ cấp (không cộng dồn)', () => {
+      const { sim, p, y } = teach('R2', 'BASE', 'LOW');
+      const a = mmPose(y);
+      press(p, 0, 1); press(p, 1, 1); steps(sim, 60);
+      const d = delta(a, mmPose(y));
+      assertNear(d.x, 10 / Math.SQRT2, 0.01); assertNear(d.y, 10 / Math.SQRT2, 0.01);
+    });
+    test('khoá Rx/Ry (BASE/TOOL/USER) có lý do; SCARA khoá hàng 5–6 ở JOINT; USER chưa có khung bị khoá', () => {
+      const { sim, p, y } = teach('R2', 'BASE');
+      for (const coord of ['BASE', 'TOOL']) {
+        p.setCoord(coord);
+        const keys = p.axisKeys();
+        assertEq(keys.map((k) => k.label).join(), 'X,Y,Z,Rx,Ry,Rz');
+        assertEq(keys.map((k) => k.locked).join(), 'false,false,false,true,true,false');
+        assertTrue(keys[3].reason.includes('J4 = 0'), keys[3].reason);
+        const q = y.q.slice(); const r = p.pressAxis(3, 1); steps(sim, 30);
+        assertEq(r.ok, false); assertTrue(r.reason.includes('Rx'), r.reason); assertTrue(sameQ(q, y.q));
+      }
+      p.setCoord('USER');
+      assertEq(p.axisKeys().every((k) => k.locked), true);
+      assertTrue(p.pressAxis(0, 1).reason.includes('User Frame'));
+      p.setRobot('R1'); p.setCoord('JOINT');
+      assertEq(p.axisKeys().map((k) => k.locked).join(), 'false,false,false,false,true,true');
+      p.setCoord('BASE');
+      assertTrue(p.axisKeys()[4].reason.includes('SCARA'));
+    });
+    test('nhãn JOINT 6-DOF: S L U R B T ↔ J1…J6; COORD xoay vòng JOINT → BASE → TOOL → USER', () => {
+      const { p } = teach('R4');
+      assertEq(p.axisKeys().map((k) => k.label).join(), 'S · J1,L · J2,U · J3,R · J4,B · J5,T · J6');
+      assertEq([1, 2, 3, 4].map(() => p.nextCoord()).join(), 'BASE,TOOL,USER,JOINT');
+      assertEq(COORDS.join(), 'JOINT,BASE,TOOL,USER');
+      assertEq(SPEEDS.join(), 'INCH,LOW,MED,HIGH');
+      p.setSpeed('INCH'); assertEq(p.changeSpeed(-1), 'INCH'); assertEq(p.changeSpeed(1), 'LOW');
+      p.changeSpeed(5); assertEq(p.speed, 'HIGH');
+    });
+    test('tool nghiêng (sau jog JOINT J5) ⇒ Descartes bị từ chối, khớp không nhảy; "Dựng tool thẳng xuống" sửa được', () => {
+      const { sim, p, y } = teach('R2', 'JOINT', 'MED');
+      jog(sim, p, 4, -1, 30);
+      p.setCoord('BASE');
+      const q = y.q.slice();
+      const r = p.pressAxis(0, 1); steps(sim, 10);
+      assertEq(r.ok, false); assertTrue(r.reason.includes('thẳng đứng'), r.reason); assertTrue(sameQ(q, y.q));
+      assertTrue(p.startGoto('ALIGN').ok);
+      watch(sim, y, 240);
+      assertNear(y.kin.fk(y.q).axis[2], -1, 1e-9);
+      assertTrue(p.pressAxis(0, 1).ok);
+      watch(sim, y, 30);
+    });
+    test('SCARA J2 > 0 (tay ngược) ⇒ Descartes bị từ chối, không lật khuỷu', () => {
+      const { sim, p, y } = teach('R1', 'BASE');
+      y.q[1] = -y.q[1]; y.q[0] += -y.q[1];               // tư thế đối xứng: cùng TCP, J2 > 0
+      const q = y.q.slice();
+      const r = p.pressAxis(0, 1); steps(sim, 10);
+      assertEq(r.ok, false); assertTrue(r.reason.includes('J2'), r.reason); assertTrue(sameQ(q, y.q));
+    });
+    test('Rz giữ lâu tới giới hạn J6: dừng có thông báo, KHÔNG quay ngược 360°', () => {
+      const { sim, p, y } = teach('R2', 'BASE', 'HIGH');
+      press(p, 5, 1);
+      watch(sim, y, Math.round(8 / DT));
+      assertTrue(p.message.text.includes('J6'), p.message.text);
+      assertTrue(Math.abs(y.q[5]) <= 270 * DEG + 1e-9);
+      assertTrue(Math.abs(y.q[5]) > 260 * DEG, `J6 = ${(y.q[5] / DEG).toFixed(1)}°`);
+      assertEq(p.moving, false);
+    });
+
+    // ───────────────────────── 2. Enable Switch ─────────────────────────
+    section('2 · Enable Switch 3 nấc');
+    test('SERVO ON READY + nấc giữa mới có servo; thiếu một trong hai thì không chạy', () => {
+      const sim = new Sim(); const p = sim.pendant; const y = sim.yrcs.R1;
+      p.setMode('TEACH');
+      assertEq(y.servoOn, false, 'vào TEACH: servo OFF');
+      holdShift(p); assertEq(y.servoOn, false, 'chưa SERVO ON READY');
+      assertTrue(p.pressAxis(0, 1).reason.includes('SERVO ON READY'));
+      p.enableKey(false); p.servoOnReady(); assertEq(y.servoOn, false);
+      assertTrue(p.pressAxis(0, 1).reason.includes('Enable'));
+      holdShift(p); assertEq(y.servoOn, true); assertEq(p.enable.position, ENABLE.LIGHT);
+      p.enableKey(false); assertEq(y.servoOn, false); assertEq(p.enable.position, ENABLE.RELEASED);
+    });
+    const RELEASERS = {
+      'thả Shift': (p) => p.enableKey(false),
+      'mất focus (blur)': (p) => p.releaseAll(),
+      'bóp mạnh (Shift+Ctrl)': (p) => p.squeeze(),
+      'bấm đúp Shift trong 300 ms': (p) => {
+        p.enableKey(false); const t = later();
+        p.enableKey(true, t); p.enableKey(false); p.enableKey(true, t + 200);
+        assertEq(p.enable.position, ENABLE.SQUEEZED);
+      },
+    };
+    for (const [name, release] of Object.entries(RELEASERS)) {
+      test(`${name} giữa lúc jog ⇒ servo OFF, khớp đứng yên trong ≤ 1 bước, không tự chạy lại`, () => {
+        for (const coord of ['JOINT', 'BASE']) {
+          const { sim, p, y } = teach('R2', coord, 'HIGH');
+          press(p, 0, 1); steps(sim, 12);
+          const moving = y.q.slice(); steps(sim, 1); assertTrue(!sameQ(moving, y.q), 'đang chạy');
+          release(p);
+          assertEq(y.servoOn, false);
+          const q = y.q.slice();
+          steps(sim, 1); assertTrue(sameQ(q, y.q), 'sau 1 bước');
+          steps(sim, 60); assertTrue(sameQ(q, y.q), 'sau 60 bước');
+          p.enableKey(false); holdShift(p); steps(sim, 30);
+          assertEq(y.servoOn, true);
+          assertTrue(sameQ(q, y.q), 'phải nhấn lại phím trục mới chạy');
+        }
+      });
+    }
+    test('sau "bóp mạnh": giữ lại không bật được tới khi THẢ HẾT mọi nguồn', () => {
+      const { p, y } = teach('R2');
+      p.squeeze();
+      assertEq(p.enable.position, ENABLE.SQUEEZED);
+      p.enableMouse(true);
+      assertEq(y.servoOn, false); assertEq(p.toggleLatch().ok, false);
+      p.enableKey(false);                                   // chuột vẫn giữ
+      holdShift(p);
+      assertEq(p.enable.position, ENABLE.SQUEEZED); assertEq(y.servoOn, false);
+      p.enableKey(false); p.enableMouse(false);
+      assertEq(p.enable.position, ENABLE.RELEASED);
+      holdShift(p);
+      assertEq(p.enable.position, ENABLE.LIGHT); assertEq(y.servoOn, true);
+    });
+    test('hai lần nhấn Shift cách > 300 ms không bị coi là bấm đúp', () => {
+      const { p } = teach('R2', 'JOINT', 'LOW', { shift: false });
+      p.enableKey(true, 1000); p.enableKey(false); p.enableKey(true, 1301);
+      assertEq(p.enable.position, ENABLE.LIGHT);
+    });
+    test('E-Stop giữa lúc jog ⇒ đứng ngay; nhả + RESET rồi jog tiếp được trong TEACH (không kẹt đóng băng)', () => {
+      const { sim, p, y } = teach('R4', 'JOINT', 'HIGH');
+      press(p, 0, 1); steps(sim, 12);
+      sim.io.set('DI_02', 0);
+      const q = y.q.slice();
+      steps(sim, 1); assertTrue(sameQ(q, y.q));
+      assertEq(sim.plc.state, 'ESTOP'); assertEq(y.servoOn, false); assertEq(p.ready, false);
+      assertEq(p.runState, 'E-STOP');
+      steps(sim, 60); assertTrue(sameQ(q, y.q));
+      assertEq(p.servoOnReady().ok, false);
+      sim.io.set('DI_02', 1); sim.io.pulse('DI_03'); steps(sim, 3);
+      assertEq(sim.plc.state, 'IDLE'); assertEq(sim.plc.frozen, false);
+      steps(sim, 30); assertTrue(sameQ(q, y.q), 'RESET không tự chạy');
+      assertTrue(p.pressAxis(0, 1).reason.includes('SERVO ON READY'));
+      p.servoOnReady(); p.enableKey(false); holdShift(p);
+      jog(sim, p, 0, -1, 30);
+      assertTrue(!sameQ(q, y.q));
+    });
+
+    // ───────────────────────── 3. 🔒 Giữ Enable ─────────────────────────
+    section('3 · Nút 🔒 Giữ Enable');
+    function latched(id = 'R2') {
+      const t = teach(id, 'JOINT', 'MED', { shift: false });
+      assertTrue(t.p.toggleLatch().ok);
+      return t;
+    }
+    test('chỉ dùng chuột vẫn jog được', () => {
+      const { sim, p, y } = latched();
+      assertEq(y.servoOn, true); assertEq(p.enable.key, false);
+      const q = y.q.slice(); jog(sim, p, 0, 1, 60);
+      assertNear((y.q[0] - q[0]) / DEG, 10, 1e-6);
+    });
+    test('tự nhả sau đúng 60 s mô phỏng không thao tác', () => {
+      const { sim, p, y } = latched();
+      seconds(sim, 59.9); assertEq(p.enable.latched, true); assertEq(y.servoOn, true);
+      seconds(sim, 0.2); assertEq(p.enable.latched, false); assertEq(y.servoOn, false);
+      assertTrue(p.message.text.includes('tự nhả'));
+    });
+    test('có thao tác thì đồng hồ 60 s đếm lại; đang giữ phím trục không bị nhả', () => {
+      const { sim, p } = latched();
+      seconds(sim, 40); jog(sim, p, 0, 1, 12);
+      seconds(sim, 40); assertEq(p.enable.latched, true);
+      p.nextCoord(); p.setCoord('JOINT');
+      seconds(sim, 59); assertEq(p.enable.latched, true);
+      p.setSpeed('LOW'); press(p, 5, 1);
+      seconds(sim, 40); assertEq(p.moving, true);
+      p.releaseAxis(5, 1); seconds(sim, 59); assertEq(p.enable.latched, true);
+      seconds(sim, 1.2); assertEq(p.enable.latched, false);
+    });
+    test('tự nhả khi đổi robot, đổi chế độ, E-Stop, mất focus, bóp mạnh', () => {
+      const cases = {
+        'đổi robot': (t) => t.p.setRobot('R3'),
+        'TEACH → PLAY': (t) => t.p.setMode('PLAY'),
+        'TEACH → REMOTE': (t) => t.p.setMode('REMOTE'),
+        'E-Stop': (t) => { t.sim.io.set('DI_02', 0); steps(t.sim, 1); },
+        blur: (t) => t.p.releaseAll(),
+        'bóp mạnh': (t) => t.p.squeeze(),
+      };
+      for (const [name, act] of Object.entries(cases)) {
+        const t = latched();
+        act(t);
+        assertEq(t.p.enable.latched, false, name);
+      }
+    });
+    test('bị khoá ở PLAY và REMOTE (có lý do)', () => {
+      const sim = new Sim(); const p = sim.pendant;
+      let r = p.toggleLatch(); assertEq(r.ok, false); assertTrue(r.reason.includes('REMOTE'), r.reason);
+      p.setMode('PLAY');
+      r = p.toggleLatch(); assertEq(r.ok, false); assertTrue(r.reason.includes('PLAY'), r.reason);
+      p.enableMouse(true); assertEq(p.enable.position, ENABLE.RELEASED);
+      assertEq(p.pressAxis(0, 1).ok, false);
+      p.servoOnReady(); assertEq(sim.yrcs.R1.servoOn, true, 'PLAY: SERVO ON không cần Enable');
+    });
+
+    // ───────────────────────── 5. Chế độ & liên động ─────────────────────────
+    section('5 · Chế độ TEACH / PLAY / REMOTE và liên động với PLC');
+    function assertNoEntry(sim, why) {
+      for (const mode of ['TEACH', 'PLAY']) {
+        const r = sim.pendant.setMode(mode);
+        assertEq(r.ok, false, `${why}: vào được ${mode}`);
+        assertEq(sim.pendant.mode, MODE.REMOTE); assertEq(sim.plc.remote, true);
+      }
+    }
+    test('không vào được TEACH/PLAY khi PLC RUN, STOPPING, E-STOP, đóng băng giữa chu kỳ', () => {
+      const sim = new Sim();
+      sim.io.pulse('DI_00'); seconds(sim, 1); assertEq(sim.plc.state, 'RUN'); assertNoEntry(sim, 'RUN');
+      sim.io.pulse('DI_01'); steps(sim, 1); assertEq(sim.plc.state, 'STOPPING'); assertNoEntry(sim, 'STOPPING');
+      sim.io.set('DI_02', 0); steps(sim, 2); assertNoEntry(sim, 'ESTOP');
+      sim.io.set('DI_02', 1); sim.io.pulse('DI_03'); steps(sim, 3);
+      assertEq(sim.plc.frozen, true, 'E-Stop giữa chu kỳ ở REMOTE vẫn đóng băng như trước');
+      assertNoEntry(sim, 'frozen');
+    });
+    test('không vào được khi có job chạy tay hoặc jog Tab 2 đang dở', () => {
+      const a = new Sim(); assertTrue(a.manual.run('R2')); assertNoEntry(a, 'job tay');
+      const b = new Sim(); const t = b.yrcs.R3.homeQ.slice(); t[0] += 5 * DEG; assertTrue(b.yrcs.R3.jogTo(t).ok);
+      assertNoEntry(b, 'jog Tab 2');
+    });
+    test('ở TEACH: START, AUTO DEMO, job tay, jog Tab 2 và lệnh HSES ghi đều bị khoá', () => {
+      const sim = new Sim(); const p = sim.pendant;
+      sim.demo.setEnabled(true);
+      assertTrue(p.setMode('TEACH').ok);
+      assertEq(sim.demo.enabled, false, 'rời REMOTE thì tắt AUTO DEMO');
+      sim.io.pulse('DI_00'); seconds(sim, 0.2);
+      assertEq(sim.plc.state, 'IDLE'); assertTrue(sim.plc.alarms.at(-1).msg.includes('TEACH'));
+      sim.demo.setEnabled(true); const n = sim.plc.alarms.length; seconds(sim, 3);
+      assertEq(sim.plc.state, 'IDLE'); assertEq(sim.plc.alarms.length, n, 'không spam cảnh báo');
+      assertEq(sim.manual.run('R3'), false);
+      assertEq(sim.manualStatus().ok, false); assertEq(sim.idleStatus().ok, true);
+      const servo = sim.yrcs.R1.servoOn;
+      sim.udp.setServo('R1', true); seconds(sim, 0.1);
+      assertEq(sim.yrcs.R1.servoOn, servo, '0x83 bị từ chối');
+      // 0x8B với đích HỢP LỆ (J1 + 5°): bị từ chối ở TEACH, chạy được khi về REMOTE (chứng minh đúng là do khoá chế độ)
+      const q = sim.yrcs.R2.q.slice();
+      const pulses = new Array(8).fill(0);
+      q.forEach((v, i) => { pulses[i] = Math.round((v / DEG + (i === 0 ? 5 : 0)) * C.UDP.PULSE_PER_DEG); });
+      const move = () => sim.udp.sendRequest('R2', { cmd: CMD.MOVE_PULSE, instance: 1, service: SERVICE.SET_SINGLE, payload: packI32([1, 1, 0, 1000, ...pulses]) });
+      move(); seconds(sim, 0.5); assertTrue(sameQ(q, sim.yrcs.R2.q), '0x8B phải bị từ chối');
+      p.setMode('REMOTE');
+      assertEq(sim.demo.enabled, false, 'AUTO DEMO bấm lúc đang TEACH không được tự chạy khi gạt về REMOTE');
+      seconds(sim, 1); assertEq(sim.plc.state, 'IDLE');
+      move(); seconds(sim, 1.5);
+      assertNear((sim.yrcs.R2.q[0] - q[0]) / DEG, 5, 0.01, '0x8B chạy ở REMOTE');
+    });
+    test('về REMOTE: trả servo, về Home bằng Work Home Pos rồi START chạy bình thường', () => {
+      const { sim, p, y } = teach('R2', 'JOINT', 'HIGH');
+      jog(sim, p, 0, 1, 60); assertEq(y.isHome(), false);
+      p.setMode('REMOTE');
+      assertEq(y.servoOn, true); assertEq(sim.plc.remote, true);
+      sim.io.pulse('DI_00'); seconds(sim, 0.1);
+      assertEq(sim.plc.state, 'IDLE'); assertTrue(sim.plc.alarms.at(-1).msg.includes('HOME'));
+      p.setMode('TEACH'); p.servoOnReady(); holdShift(p);
+      assertTrue(p.startGoto('HOME').ok); seconds(sim, 0.2);
+      p.stopGoto(); const q = y.q.slice(); steps(sim, 30);
+      assertTrue(sameQ(q, y.q), 'buông FWD là dừng'); assertEq(y.isHome(), false);
+      assertTrue(p.startGoto('HOME').ok); watch(sim, y, Math.round(4 / DT));
+      assertEq(y.isHome(), true); assertTrue(p.message.text.includes('Work Home Pos'));
+      p.setMode('REMOTE'); sim.io.pulse('DI_00'); seconds(sim, 20);
+      assertEq(sim.plc.state, 'RUN'); assertTrue(sim.plc.cycles >= 1); assertEq(sim.zoneGuard.count, 0);
+    });
+    test('IN/OUT: OT# bật tay chỉ ở TEACH; về REMOTE tắt OT# bật tay nhưng KHÔNG tự thả vật, START bị chặn', () => {
+      const sim = new Sim(); const p = sim.pendant; const y = sim.yrcs.R1;
+      assertEq(p.toggleOutput(1).ok, false);
+      p.setMode('TEACH');
+      p.toggleOutput(3); p.toggleOutput(5); assertEq(y.out[3] && y.out[5], true);
+      assertEq(p.toggleOutput(0).ok, false); assertEq(p.toggleOutput(9).ok, false);
+      p.setMode('REMOTE'); assertEq(y.out[3] || y.out[5], false);
+      // hút thật một thân tại P1 (đặt sẵn vật + TCP tại điểm gắp)
+      sim.setup.prepareP1(false);
+      const home = y.q.slice();
+      teleport(y, { ...(() => { const s = y.positions.get('P012'); return { x: s.x * MM, y: s.y * MM, z: s.z * MM, yaw: s.rz * DEG }; })() });
+      p.setMode('TEACH'); p.toggleOutput(1); seconds(sim, 0.5);        // servo OFF vẫn hút được (khí nén)
+      assertEq(y.tool.isHolding, true);
+      p.setMode('REMOTE'); assertEq(y.tool.isHolding, true); assertEq(y.out[1], true);
+      for (let i = 0; i < home.length; i++) y.q[i] = home[i];
+      sim.io.pulse('DI_00'); seconds(sim, 0.1);
+      assertEq(sim.plc.state, 'IDLE'); assertTrue(sim.plc.alarms.at(-1).msg.includes('giữ vật'));
+      p.setMode('TEACH'); p.toggleOutput(1);
+      assertEq(y.tool.isHolding, false); assertEq(p.message.code, 'DROP_FAULT');
+      p.setMode('REMOTE'); sim.io.pulse('DI_00'); seconds(sim, 0.1); assertEq(sim.plc.state, 'RUN');
+    });
+    test('500 lệnh jog ngẫu nhiên (4 robot × 4 hệ × 4 cấp tốc độ): 0 ZONE VIOLATION, không nhảy khớp, TCP ≤ 250 mm/s', () => {
+      const sim = new Sim(); const p = sim.pendant; const rng = new Rng(500);
+      const int = (lo, hi) => Math.min(hi, lo + Math.floor(rng.next() * (hi - lo + 1)));
+      p.setMode('TEACH');
+      for (const id of IDS) setUserFrame(p, sim.yrcs[id], 30);
+      let accepted = 0; let vmax = 0;
+      const byCoord = { JOINT: 0, BASE: 0, TOOL: 0, USER: 0 };
+      for (let k = 0; k < 500; k++) {
+        const id = IDS[int(0, 3)];
+        p.setRobot(id); p.setCoord(COORDS[int(0, 3)]); p.setSpeed(SPEEDS[int(0, 3)]);
+        p.servoOnReady(); p.enableKey(false); holdShift(p);
+        p.setHighSpeed(rng.next() < 0.3);
+        const y = sim.yrcs[id]; const n = int(1, 150); const before = y.q.slice();
+        let r;
+        if (rng.next() < 0.12) r = p.startGoto(rng.next() < 0.6 ? 'HOME' : 'ALIGN');
+        else {
+          const coord = p.coord; const axis = int(0, 5);
+          r = p.pressAxis(axis, rng.next() < 0.5 ? -1 : 1);
+          if (r.ok) byCoord[coord]++;
+        }
+        if (r.ok) accepted++;
+        vmax = Math.max(vmax, watch(sim, y, n));
+        p.releaseMotion();
+        if (rng.next() < 0.05 && !sameQ(before, y.q)) { p.startGoto('HOME'); watch(sim, y, 600); p.releaseMotion(); }
+      }
+      assertEq(sim.zoneGuard.count, 0, 'ZONE VIOLATION');
+      assertEq(sim.plc.state, 'IDLE'); assertEq(sim.plc.alarm, null);
+      assertTrue(IDS.every((id) => sim.yrcs[id].fault === null));
+      assertTrue(vmax <= MAX_V + 1e-6, `TCP ${vmax} mm/s`);
+      assertTrue(accepted >= 200, `chỉ ${accepted} lệnh được nhận — test quá yếu`);
+      for (const c of COORDS) assertTrue(byCoord[c] >= 15, `hệ ${c} chỉ có ${byCoord[c]} lệnh`);
+    });
+
+    // ───────────────────────── 6. Tốc độ ─────────────────────────
+    section('6 · Tốc độ tay');
+    test('HIGH và HIGH SPEED ở cả 4 hệ toạ độ: tốc độ TCP đo được ≤ 250 mm/s', () => {
+      for (const id of IDS) {
+        for (const coord of COORDS) {
+          for (const high of [false, true]) {
+            const { sim, p, y } = teach(id, coord, 'HIGH');
+            if (coord === 'USER') setUserFrame(p, y, 30);
+            p.setHighSpeed(high);
+            press(p, 0, coord === 'JOINT' ? 1 : -1);
+            const v = watch(sim, y, 30);
+            assertTrue(v <= MAX_V + 1e-6, `${id} ${coord} HIGH${high ? ' SPEED' : ''}: ${v} mm/s`);
+            assertTrue(v > 20, `${id} ${coord}: gần như không chạy (${v} mm/s)`);
+            if (coord !== 'JOINT') assertNear(v, high ? 250 : 200, 0.01, `${id} ${coord} tốc độ cấp`);
+          }
+        }
+      }
+    });
+    test('JOINT HIGH SPEED với tay đòn dài (R4 J1 vươn xa) bị kẹp đúng 250 mm/s', () => {
+      const { sim, p, y } = teach('R4', 'JOINT', 'HIGH');
+      teleport(y, { x: 0.45, y: 0 });
+      p.setHighSpeed(true); press(p, 0, -1);
+      const v = watch(sim, y, 20);
+      assertTrue(v <= MAX_V + 1e-6 && v > MAX_V - 0.5, `${v} mm/s (90°/s ở bán kính 450 mm = 707 mm/s nếu không kẹp)`);
+    });
+    test('cấp LOW < MED < HIGH (JOINT 5 / 20 / 45 °/s)', () => {
+      for (const [speed, rate] of [['LOW', 5], ['MED', 20], ['HIGH', 45]]) {
+        const { sim, p, y } = teach('R3', 'JOINT', speed);
+        const q = y.q[5]; jog(sim, p, 5, 1, 120);
+        assertNear((y.q[5] - q) / DEG, rate, 1e-6, speed);
+      }
+    });
+    test('INCH BASE: mỗi lần bấm đúng 0.1 mm (giữ lâu không lặp); 10 lần = 1.000 mm; Rz 0.1°', () => {
+      for (const id of IDS) {
+        const { sim, p, y } = teach(id, 'BASE', 'INCH');
+        for (const axis of [0, 1, 2]) {
+          const a = mmPose(y);
+          press(p, axis, 1); steps(sim, 120);
+          const d = delta(a, mmPose(y));
+          assertNear(d[['x', 'y', 'z'][axis]], 0.1, 1e-6, `${id} trục ${axis}`);
+          assertDelta(d, { [['x', 'y', 'z'][axis]]: 0.1 }, `${id}`);
+          p.releaseAxis(axis, 1);
+        }
+        const a = mmPose(y);
+        for (let i = 0; i < 10; i++) { jog(sim, p, 0, -1, 3); }
+        assertNear(delta(a, mmPose(y)).x, -1, 1e-6, `${id} 10 lần`);
+        const b = mmPose(y); jog(sim, p, 5, 1, 3);
+        assertNear(delta(b, mmPose(y)).rz, 0.1, 1e-6, `${id} Rz`);
+      }
+    });
+    test('INCH JOINT: 0.1° mỗi lần; J3 của SCARA 0.1 mm', () => {
+      const a = teach('R2', 'JOINT', 'INCH');
+      for (let i = 0; i < 6; i++) {
+        const q = a.y.q[i]; jog(a.sim, a.p, i, -1, 5);
+        assertNear((a.y.q[i] - q) / DEG, -0.1, 1e-9, `J${i + 1}`);
+      }
+      const b = teach('R1', 'JOINT', 'INCH');
+      const q = b.y.q[2]; jog(b.sim, b.p, 2, 1, 5);
+      assertNear((b.y.q[2] - q) / MM, 0.1, 1e-9);
+    });
+
+    section('User Frame dạy trên Pendant');
+    test('dạy ORG/XX/XY bằng jog rồi Tạo khung ⇒ θ = 30°, jog USER đi theo khung', () => {
+      const { sim, p, y } = teach('R2', 'TOOL', 'MED');
+      teleport(y, { yaw: 30 * DEG });
+      assertEq(p.buildFrame().ok, false, 'thiếu điểm');
+      assertTrue(p.recordFramePoint('ORG').ok);
+      jog(sim, p, 0, 1, 60); p.recordFramePoint('XX');
+      jog(sim, p, 1, -1, 60); p.recordFramePoint('XY');      // TOOL Y− = phía +Y_U
+      const r = p.buildFrame();
+      assertEq(r.ok, true, r.reason); assertEq(r.warnings.length, 0);
+      const f = p.frames.get('R2');
+      assertNear(f.theta / DEG, 30, 1e-6);
+      p.setCoord('USER'); const a = mmPose(y); jog(sim, p, 0, 1, 15);
+      assertDelta(delta(a, mmPose(y)), { x: 10 * Math.cos(30 * DEG), y: 10 * Math.sin(30 * DEG) }, 'USER X+');
+      // đang đứng tại XY (40, 40) trong khung rồi đi thêm X_U 10 mm ⇒ CURRENT POSITION USER = (50, 40, 0)
+      const cur = p.currentPosition();
+      assertNear(cur.user.x, 50, 0.01); assertNear(cur.user.y, 40, 0.01); assertNear(cur.user.z, 0, 0.01);
+    });
+    test('tạo khung lỗi (3 điểm trùng) ⇒ mã lỗi, giữ khung cũ; khung riêng từng robot', () => {
+      const { p, y } = teach('R2', 'BASE');
+      setUserFrame(p, y, 30);
+      const old = p.frames.get('R2');
+      for (const n of ['ORG', 'XX', 'XY']) p.recordFramePoint(n);
+      const r = p.buildFrame();
+      assertEq(r.ok, false); assertEq(r.error, 'POINTS_COINCIDENT'); assertEq(p.message.code, 'POINTS_COINCIDENT');
+      assertEq(p.frames.get('R2'), old);
+      assertEq(p.frames.get('R3'), null);
+      p.clearFrame(); assertEq(p.frames.get('R2'), null);
+    });
+
+    // ───────────────────────── Giao diện ─────────────────────────
+    section('Cửa sổ Pendant (DOM)');
+    const fixture = document.getElementById('fixture');
+    let current = null;
+    function makeUi(id = 'R2') {
+      if (current) current.dispose();
+      const sim = new Sim();
+      const ui = new Pendant(fixture, sim.pendant);
+      current = ui;
+      sim.pendant.setRobot(id);
+      ui.open();
+      const $ = (sel) => ui.root.querySelector(sel);
+      const axisBtn = (axis, dir) => $(`.pd-axiskey[data-axis="${axis}"][data-dir="${dir}"]`);
+      const mode = (m) => $(`.pd-mode[data-mode="${m}"]`);
+      return { sim, ui, p: sim.pendant, y: sim.yrcs[id], $, axisBtn, mode };
+    }
+    const pointer = (node, type) => node.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    const key = (node, type, k, code, o = {}) => node.dispatchEvent(new KeyboardEvent(type, { key: k, code, bubbles: true, cancelable: true, ...o }));
+    function uiTeach(u) { u.mode('TEACH').click(); u.$('.pd-servo').click(); }
+
+    test('rộng 720 px, ẩn/hiện được, 4 mục Main menu, 6 hàng phím trục, thanh trạng thái 6 ô', () => {
+      const u = makeUi();
+      assertEq(u.ui.root.offsetWidth, 720);
+      assertEq([...u.ui.root.querySelectorAll('.pd-menubtn')].map((b) => b.textContent).join(), 'JOB,VARIABLE,IN/OUT,ROBOT');
+      assertEq(u.ui.root.querySelectorAll('.pd-axis').length, 6);
+      assertEq(u.ui.root.querySelectorAll('.pd-stat').length, 6);
+      assertEq(u.ui.toggle(), false); assertEq(u.ui.root.hidden, true);
+      assertEq(u.ui.toggle(), true); assertEq(u.ui.root.hidden, false);
+    });
+    test('không tràn: chiều cao nằm trong viewport 1366×768, phần thân không phải cuộn', () => {
+      const u = makeUi();
+      assertTrue(u.ui.root.offsetHeight <= 692 - 56, `cao ${u.ui.root.offsetHeight}px`);
+      const body = u.$('.pd-body');
+      uiTeach(u); u.p.setCoord('BASE'); u.ui.update();
+      assertTrue(body.scrollHeight <= body.clientHeight + 1, `thân ${body.scrollHeight} > ${body.clientHeight}`);
+    });
+    test('thanh trạng thái bám Model (hệ toạ độ, tốc độ, chế độ, servo, trạng thái)', () => {
+      const u = makeUi(); uiTeach(u);
+      u.$('.pd-coord').click(); u.$('.pd-fast').click();
+      const text = (k) => u.$(`.pd-stat[data-stat="${k}"] .pd-statvalue`).textContent;
+      assertTrue(text('coord').includes('BASE')); assertTrue(text('speed').includes('MED'));
+      assertEq(text('mode'), 'TEACH'); assertEq(text('servo'), 'READY'); assertTrue(text('run').includes('STOP'));
+      u.sim.io.set('DI_02', 0); steps(u.sim, 2); u.ui.update();
+      assertTrue(text('run').includes('E-STOP'));
+    });
+    test('chuột: 🔒 Giữ Enable (viền vàng) + giữ phím trục ⇒ chạy; pointerup / rời nút ⇒ dừng', () => {
+      const u = makeUi(); uiTeach(u);
+      u.$('.pd-latch').click();
+      assertEq(u.ui.root.classList.contains('latched'), true);
+      for (const stop of ['pointerup', 'pointerleave']) {
+        const q = u.y.q.slice();
+        pointer(u.axisBtn(0, 1), 'pointerdown'); steps(u.sim, 30);
+        assertTrue(u.y.q[0] > q[0], 'chạy khi giữ');
+        pointer(u.axisBtn(0, 1), stop);
+        const r = u.y.q.slice(); steps(u.sim, 30); assertTrue(sameQ(r, u.y.q), `dừng khi ${stop}`);
+      }
+      u.$('.pd-latch').click(); assertEq(u.ui.root.classList.contains('latched'), false);
+    });
+    test('nút ENABLE giữ chuột: nhấn = nấc giữa, buông = thả', () => {
+      const u = makeUi(); uiTeach(u);
+      pointer(u.$('.pd-enable'), 'pointerdown');
+      assertEq(u.p.enable.position, ENABLE.LIGHT); assertEq(u.y.servoOn, true);
+      assertTrue(u.$('.pd-position.cur').textContent.includes('Giữ nhẹ'));
+      pointer(u.$('.pd-enable'), 'pointerup');
+      assertEq(u.y.servoOn, false);
+    });
+    test('bàn phím: Shift + phím trục (Z/A) chạy, buông là dừng, thả Shift là servo OFF', () => {
+      const u = makeUi(); uiTeach(u); u.ui.root.focus();
+      key(u.ui.root, 'keydown', 'Shift', 'ShiftLeft', { shiftKey: true });
+      assertEq(u.y.servoOn, true);
+      const q = u.y.q.slice();
+      key(u.ui.root, 'keydown', 'A', 'KeyA', { shiftKey: true }); steps(u.sim, 30);
+      key(u.ui.root, 'keydown', 'A', 'KeyA', { shiftKey: true, repeat: true });
+      assertTrue(u.y.q[0] > q[0]);
+      key(u.ui.root, 'keyup', 'A', 'KeyA', { shiftKey: true });
+      const r = u.y.q.slice(); steps(u.sim, 30); assertTrue(sameQ(r, u.y.q));
+      key(u.ui.root, 'keydown', 'Z', 'KeyZ', { shiftKey: true }); steps(u.sim, 30);
+      assertTrue(u.y.q[0] < r[0]);
+      key(u.ui.root, 'keyup', 'Shift', 'ShiftLeft');
+      assertEq(u.y.servoOn, false);
+      const s = u.y.q.slice(); steps(u.sim, 30); assertTrue(sameQ(s, u.y.q));
+    });
+    test('window blur khi đang giữ Shift + phím trục + 🔒 ⇒ thả hết, servo OFF', () => {
+      const u = makeUi(); uiTeach(u); u.ui.root.focus(); u.$('.pd-latch').click();
+      key(u.ui.root, 'keydown', 'Shift', 'ShiftLeft', { shiftKey: true });
+      key(u.ui.root, 'keydown', 'A', 'KeyA', { shiftKey: true }); steps(u.sim, 10);
+      window.dispatchEvent(new Event('blur'));
+      assertEq(u.y.servoOn, false); assertEq(u.p.enable.latched, false); assertEq(u.p.moving, false);
+      const q = u.y.q.slice(); steps(u.sim, 30); assertTrue(sameQ(q, u.y.q));
+    });
+    test('Shift + Ctrl = bóp mạnh', () => {
+      const u = makeUi(); uiTeach(u);
+      key(document.body, 'keydown', 'Shift', 'ShiftLeft', { shiftKey: true });
+      assertEq(u.y.servoOn, true);
+      key(document.body, 'keydown', 'Control', 'ControlLeft', { shiftKey: true, ctrlKey: true });
+      assertEq(u.p.enable.position, ENABLE.SQUEEZED); assertEq(u.y.servoOn, false);
+      key(document.body, 'keyup', 'Shift', 'ShiftLeft');
+      assertEq(u.p.enable.position, ENABLE.RELEASED);
+    });
+    test('phím tắt chung: Pendant có focus chỉ chiếm phím trục; E (E-STOP) luôn lọt; mất focus / REMOTE trả hết', () => {
+      const u = makeUi();
+      const got = [];
+      const spy = (e) => got.push(e.code);
+      window.addEventListener('keydown', spy);
+      const outside = document.createElement('button'); document.body.appendChild(outside);
+      try {
+        const send = (node, codes) => { got.length = 0; for (const c of codes) key(node, 'keydown', c.slice(3).toLowerCase(), c); return got.join(); };
+        u.ui.root.focus();
+        assertEq(send(u.ui.root, ['KeyX', 'KeyC']), 'KeyX,KeyC', 'REMOTE: không chiếm phím');
+        uiTeach(u); u.ui.root.focus();
+        assertEq(send(u.ui.root, ['KeyX', 'KeyC', 'KeyA', 'KeyH']), '', 'TEACH có focus: chiếm phím trục');
+        assertEq(send(u.ui.root, ['KeyE', 'KeyP']), 'KeyE,KeyP');
+        outside.focus();
+        assertEq(send(outside, ['KeyX']), 'KeyX', 'focus ngoài Pendant');
+      } finally {
+        window.removeEventListener('keydown', spy);
+        outside.remove();
+      }
+    });
+    test('hàng Rx/Ry: nút khoá, tooltip + dòng lý do; bấm không làm robot chạy', () => {
+      const u = makeUi(); uiTeach(u); u.$('.pd-latch').click(); u.$('.pd-coord').click();
+      assertEq(u.axisBtn(3, 1).classList.contains('locked'), true);
+      assertTrue(u.axisBtn(4, -1).title.includes('J4 = 0'));
+      assertTrue(u.$('.pd-locknote').textContent.includes('Rx, Ry'));
+      const q = u.y.q.slice(); pointer(u.axisBtn(3, 1), 'pointerdown'); steps(u.sim, 30); u.ui.update();
+      assertTrue(sameQ(q, u.y.q)); assertTrue(u.$('.pd-message').textContent.includes('Rx'));
+      pointer(u.axisBtn(3, 1), 'pointerup');
+      assertEq(u.axisBtn(0, 1).classList.contains('locked'), false);
+    });
+    test('JOB / VARIABLE / IN/OUT: nội dung đúng robot; bấm OT#(1) bật/tắt ngõ ra', () => {
+      const u = makeUi('R4');
+      assertEq(u.ui.root.querySelectorAll('.pd-jobline').length, u.y.programLines.length);
+      u.$('.pd-menubtn[data-menu="variable"]').click();
+      assertEq(u.$('[data-view="variable"] .pd-list').children.length, u.y.positions.size);
+      u.$('.pd-menubtn[data-menu="io"]').click();
+      const ot = u.$('.pd-otbtn[data-ot="1"]');
+      ot.click(); assertEq(u.y.out[1], false, 'REMOTE: không bật được');
+      u.mode('TEACH').click(); ot.click();
+      assertEq(u.y.out[1], true); assertEq(ot.classList.contains('on'), true);
+      ot.click(); assertEq(u.y.out[1], false);
+      assertEq(u.ui.root.querySelectorAll('.pd-otbtn').length, 8);
+    });
+    test('ROBOT: giữ FWD về Work Home Pos; Ghi ORG/XX/XY + Tạo khung hiện mã lỗi', () => {
+      const u = makeUi('R2'); uiTeach(u); u.$('.pd-latch').click();
+      pointer(u.axisBtn(0, 1), 'pointerdown'); steps(u.sim, 120); pointer(u.axisBtn(0, 1), 'pointerup');
+      assertEq(u.y.isHome(), false);
+      u.$('.pd-menubtn[data-menu="robot"]').click();
+      pointer(u.$('.pd-fwd'), 'pointerdown'); seconds(u.sim, 3); pointer(u.$('.pd-fwd'), 'pointerup');
+      assertEq(u.y.isHome(), true);
+      for (const n of ['ORG', 'XX', 'XY']) u.$(`.pd-record[data-point="${n}"]`).click();
+      u.$('.pd-build').click(); u.ui.update();
+      assertTrue(u.$('.pd-message').textContent.includes('POINTS_COINCIDENT'));
+    });
+    test('nút × đóng cửa sổ ⇒ gạt về REMOTE, PLC được START trở lại', () => {
+      const u = makeUi(); uiTeach(u);
+      u.$('.pd-close').click();
+      assertEq(u.ui.visible, false); assertEq(u.p.mode, 'REMOTE'); assertEq(u.sim.plc.remote, true);
+      u.sim.io.pulse('DI_00'); steps(u.sim, 3); assertEq(u.sim.plc.state, 'RUN');
+    });
+    test('kéo thanh tiêu đề di chuyển cửa sổ và không ra khỏi vùng chứa', () => {
+      const u = makeUi();
+      const x0 = u.ui.root.offsetLeft; const y0 = u.ui.root.offsetTop;
+      const at = (type, node, x, y) => node.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y }));
+      at('pointerdown', u.$('.pd-brand'), 100, 100); at('pointermove', window, 150, 120); at('pointerup', window, 150, 120);
+      assertEq(u.ui.root.offsetLeft, x0 + 50); assertEq(u.ui.root.offsetTop, y0 + 20);
+      at('pointermove', window, 400, 400); assertEq(u.ui.root.offsetLeft, x0 + 50, 'đã nhả chuột');
+      at('pointerdown', u.$('.pd-brand'), 0, 0); at('pointermove', window, 9000, 9000); at('pointerup', window, 0, 0);
+      assertTrue(u.ui.root.offsetLeft + u.ui.root.offsetWidth <= fixture.clientWidth);
+      assertTrue(u.ui.root.offsetTop < fixture.clientHeight);
+    });
+    test('đổi robot 40 lần: số DOM node ổn định; dispose gỡ sạch listener bàn phím', () => {
+      const u = makeUi('R1');
+      const count = () => u.ui.root.querySelectorAll('*').length;
+      for (const id of IDS) { u.$(`.pd-robot[data-robot="${id}"]`).click(); }
+      u.$('.pd-robot[data-robot="R1"]').click();
+      const n = count();
+      for (let i = 0; i < 40; i++) u.$(`.pd-robot[data-robot="${IDS[i % 4]}"]`).click();
+      u.$('.pd-robot[data-robot="R1"]').click();
+      assertEq(count(), n);
+      uiTeach(u); u.ui.dispose(); current = null;
+      assertEq(fixture.querySelectorAll('.pendant').length, 0);
+      u.p.setMode('TEACH'); u.p.servoOnReady();
+      key(document.body, 'keydown', 'Shift', 'ShiftLeft', { shiftKey: true });
+      assertEq(u.p.enable.position, ENABLE.RELEASED);
+    });
+    test('kiến trúc: control/teach không đụng DOM/Three; ui/pendant không dùng innerHTML, không gọi thẳng YRC', async () => {
+      const text = async (f) => (await fetch(`../js/${f}.js`)).text();
+      for (const f of ['pendantModel', 'jogController', 'manualJog', 'enableSwitch', 'userFrames', 'pendantDisplay']) {
+        const src = await text(`control/teach/${f}`);
+        assertTrue(!/from 'three'|\bdocument\.|\bwindow\.|localStorage|\.\.\/\.\.\/(ui|scene|robots)\//.test(src), `${f}.js`);
+        assertTrue(src.split('\n').length <= 400, `${f}.js quá 400 dòng`);
+      }
+      for (const f of ['pendant', 'keypad', 'screens', 'pendantInput', 'holdButton']) {
+        const src = await text(`ui/pendant/${f}`);
+        assertTrue(!/innerHTML|outerHTML|insertAdjacentHTML/.test(src), `${f}.js dùng innerHTML`);
+        assertTrue(!/\.jogTo\(|\.moveTo\(|\.servoOn\s*=|\.setOutput\(/.test(src), `${f}.js điều khiển robot trực tiếp`);
+        assertTrue(!/from 'three'/.test(src) && src.split('\n').length <= 400, `${f}.js`);
+      }
+    });
+    test('dọn dẹp', () => { if (current) current.dispose(); current = null; });
+
+    run();
+  </script>
+</body>
+</html>

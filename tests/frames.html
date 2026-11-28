@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · User Frame / Tool Frame (Task 16)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 16 — kinematics/frames.js (toán thuần)</h3>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import { TEACH } from '../js/config.js';
+    import {
+      FRAME_ERROR, FRAME_WARNING, BASE_FRAME, buildUserFrame, toolFrame, toFrame, fromFrame, addAxisDirection,
+    } from '../js/kinematics/frames.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { MM, DEG, angleDiff } from '../js/utils/math.js';
+
+    const MIN = TEACH.FRAME_MIN_MM * MM;
+    const P = (x, y, z) => ({ x: x * MM, y: y * MM, z: z * MM });
+    const build = (o, x, y) => buildUserFrame(o, x, y, MIN);
+    const ORG = P(300, -50, 40);
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    /** Không có NaN / Infinity ở bất cứ đâu trong kết quả. */
+    const finiteDeep = (v) => (typeof v === 'number' ? Number.isFinite(v)
+      : (v && typeof v === 'object' ? Object.values(v).every(finiteDeep) : true));
+    function expectError(r, code, label) {
+      assertEq(r.ok, false, label); assertEq(r.error, code, label); assertEq(r.frame, null, label);
+      assertTrue(finiteDeep(r), `${label}: có NaN`);
+    }
+    function assertRightHanded(f, label = '') {
+      for (const e of [f.ex, f.ey, f.ez]) assertNear(Math.hypot(...e), 1, 1e-12, `${label} |e|`);
+      assertNear(dot(f.ex, f.ey), 0, 1e-12, `${label} ex·ey`);
+      const c = cross(f.ex, f.ey);
+      c.forEach((v, i) => assertNear(v, f.ez[i], 1e-12, `${label} ex×ey`));
+    }
+
+    section('Kiểm tra lỗi 3 điểm (ngưỡng TEACH.FRAME_MIN_MM)');
+    test('ngưỡng trong config = 5 mm', () => assertEq(TEACH.FRAME_MIN_MM, 5));
+    test('XX trùng ORG, cách < 5 mm, hoặc chỉ khác Z ⇒ POINTS_COINCIDENT', () => {
+      const xy = P(300, 50, 40);
+      expectError(build(ORG, { ...ORG }, xy), FRAME_ERROR.POINTS_COINCIDENT, 'trùng');
+      expectError(build(ORG, P(304.9, -50, 40), xy), FRAME_ERROR.POINTS_COINCIDENT, '4.9 mm');
+      expectError(build(ORG, P(303, -46.1, 40), xy), FRAME_ERROR.POINTS_COINCIDENT, '4.92 mm chéo');
+      expectError(build(ORG, P(300, -50, 200), xy), FRAME_ERROR.POINTS_COINCIDENT, 'chỉ khác Z');
+      assertEq(build(ORG, P(305.1, -50, 40), xy).ok, true, '5.1 mm hợp lệ');
+    });
+    test('XY trùng ORG / trùng XX / thẳng hàng / cách đường < 5 mm ⇒ POINTS_COLLINEAR', () => {
+      const xx = P(400, -50, 40);
+      expectError(build(ORG, xx, { ...ORG }), FRAME_ERROR.POINTS_COLLINEAR, 'XY = ORG');
+      expectError(build(ORG, xx, { ...xx }), FRAME_ERROR.POINTS_COLLINEAR, 'XY = XX');
+      expectError(build(ORG, xx, P(500, -50, 40)), FRAME_ERROR.POINTS_COLLINEAR, 'thẳng hàng phía trước');
+      expectError(build(ORG, xx, P(100, -50, 40)), FRAME_ERROR.POINTS_COLLINEAR, 'thẳng hàng phía sau');
+      expectError(build(ORG, xx, P(350, -45.1, 40)), FRAME_ERROR.POINTS_COLLINEAR, '4.9 mm');
+      expectError(build(ORG, xx, P(350, -54.9, 40)), FRAME_ERROR.POINTS_COLLINEAR, '−4.9 mm');
+      expectError(build(ORG, xx, P(350, -50, 300)), FRAME_ERROR.POINTS_COLLINEAR, 'chỉ lệch theo Z');
+      assertEq(build(ORG, xx, P(350, -44.9, 40)).ok, true, '5.1 mm hợp lệ');
+    });
+    test('điểm thiếu / NaN / Infinity / ngưỡng sai ⇒ INVALID_POINT, không NaN', () => {
+      const xx = P(400, -50, 40); const xy = P(300, 50, 40);
+      for (const bad of [null, undefined, { x: NaN, y: 0, z: 0 }, { x: 0, y: Infinity, z: 0 }, { x: 0, y: 0 }]) {
+        expectError(build(bad, xx, xy), FRAME_ERROR.INVALID_POINT, 'ORG');
+        expectError(build(ORG, bad, xy), FRAME_ERROR.INVALID_POINT, 'XX');
+        expectError(build(ORG, xx, bad), FRAME_ERROR.INVALID_POINT, 'XY');
+      }
+      expectError(buildUserFrame(ORG, xx, xy, undefined), FRAME_ERROR.INVALID_POINT, 'thiếu ngưỡng');
+    });
+
+    section('Dựng khung');
+    test('XX, XY khác cao độ ORG ⇒ khung vẫn nằm ngang: Z_U = (0,0,1) ± 1e-12, gốc giữ Z của ORG', () => {
+      const r = build(ORG, P(400, 7.735, 180), P(250, 36.6, -90));
+      assertEq(r.ok, true, String(r.error));
+      assertNear(r.frame.ez[0], 0, 1e-12); assertNear(r.frame.ez[1], 0, 1e-12); assertNear(r.frame.ez[2], 1, 1e-12);
+      assertEq(r.frame.ex[2], 0); assertEq(r.frame.ey[2], 0);
+      assertNear(r.frame.origin.z, ORG.z, 0);
+      assertNear(r.frame.theta, Math.atan2(57.735, 100), 1e-9);   // hướng ORG→XX đã chiếu
+      assertEq(r.warnings.length, 0);
+    });
+    test('XY phía Y âm ⇒ cảnh báo, khung vẫn tay phải (Y_U = Z × X)', () => {
+      const xx = P(400, -50, 40);
+      const up = build(ORG, xx, P(320, 30, 40));
+      const down = build(ORG, xx, P(320, -130, 40));
+      assertEq(up.warnings.length, 0);
+      assertEq(down.warnings.join(), FRAME_WARNING.XY_NEGATIVE_SIDE);
+      for (const r of [up, down]) { assertRightHanded(r.frame); assertNear(r.frame.ey[1], 1, 1e-12); }
+    });
+    test('200 bộ điểm ngẫu nhiên: trực chuẩn, tay phải, X_U hướng về XX đã chiếu', () => {
+      const rng = new Rng(16);
+      let built = 0;
+      while (built < 200) {
+        const pt = () => P(rng.range(-500, 500), rng.range(-500, 500), rng.range(-200, 300));
+        const [o, x, y] = [pt(), pt(), pt()];
+        const r = build(o, x, y);
+        assertTrue(finiteDeep(r), 'NaN');
+        if (!r.ok) continue;
+        built++;
+        assertRightHanded(r.frame, `#${built}`);
+        const d = [x.x - o.x, x.y - o.y, 0];
+        assertNear(dot(d, r.frame.ex), Math.hypot(...d), 1e-9);
+        assertNear(dot(d, r.frame.ey), 0, 1e-9);
+      }
+    });
+
+    section('Đổi toạ độ');
+    test('BF → USER → BF: 1000 điểm ngẫu nhiên, sai số < 1e-9', () => {
+      const rng = new Rng(1000);
+      let worst = 0;
+      for (let i = 0; i < 1000; i++) {
+        const th = rng.range(-Math.PI, Math.PI);
+        const o = P(rng.range(-500, 500), rng.range(-500, 500), rng.range(0, 300));
+        const r = build(o, { x: o.x + 0.1 * Math.cos(th), y: o.y + 0.1 * Math.sin(th), z: rng.range(-1, 1) },
+          { x: o.x - 0.1 * Math.sin(th), y: o.y + 0.1 * Math.cos(th), z: rng.range(-1, 1) });
+        assertEq(r.ok, true);
+        const p = { x: rng.range(-1, 1), y: rng.range(-1, 1), z: rng.range(-0.5, 0.5), yaw: rng.range(-Math.PI, Math.PI) };
+        const back = fromFrame(r.frame, toFrame(r.frame, p));
+        worst = Math.max(worst, Math.abs(back.x - p.x), Math.abs(back.y - p.y), Math.abs(back.z - p.z), Math.abs(angleDiff(back.yaw, p.yaw)));
+      }
+      assertTrue(worst < 1e-9, `sai số lớn nhất ${worst}`);
+    });
+    test('USER: gốc → (0,0,0); XX → (+d, 0, 0); điểm phía +Y_U có y > 0; yaw = yaw_BF − θ', () => {
+      const r = build(P(300, 0, 100), P(386.6025403784, 50, 100), P(250, 86.6025403784, 100));
+      assertEq(r.ok, true);
+      assertNear(r.frame.theta, 30 * DEG, 1e-9);
+      const o = toFrame(r.frame, { ...P(300, 0, 100), yaw: 30 * DEG });
+      assertNear(o.x, 0, 1e-12); assertNear(o.y, 0, 1e-12); assertNear(o.z, 0, 1e-12); assertNear(o.yaw, 0, 1e-9);
+      const x = toFrame(r.frame, { ...P(386.6025403784, 50, 100), yaw: 0 });
+      assertNear(x.x, 0.1, 1e-9); assertNear(x.y, 0, 1e-9);
+      assertTrue(toFrame(r.frame, { ...P(250, 86.6025403784, 100), yaw: 0 }).y > 0);
+    });
+    test('toFrame/fromFrame cho phép `out` trùng đầu vào (không đọc đè)', () => {
+      const r = build(ORG, P(400, 7.7, 40), P(250, 36.6, 40));
+      const p = { x: 0.2, y: -0.3, z: 0.1, yaw: 1 };
+      const a = toFrame(r.frame, { ...p });
+      const q = { ...p }; toFrame(r.frame, q, q);
+      assertNear(q.x, a.x, 0); assertNear(q.y, a.y, 0);
+      fromFrame(r.frame, q, q);
+      assertNear(q.x, p.x, 1e-12); assertNear(q.y, p.y, 1e-12);
+    });
+
+    section('Tool Frame (theo yaw tool, Z_T hướng xuống)');
+    test('tool yaw 30°: X_T = (cos, sin, 0), Y_T = Z_T × X_T, Z_T = −Z_BF, tay phải', () => {
+      const f = toolFrame({ x: 0.4, y: 0.1, z: 0.2, yaw: 30 * DEG });
+      assertRightHanded(f);
+      assertNear(f.ex[0], Math.cos(30 * DEG), 1e-12); assertNear(f.ex[1], Math.sin(30 * DEG), 1e-12);
+      assertNear(f.ey[0], Math.sin(30 * DEG), 1e-12); assertNear(f.ey[1], -Math.cos(30 * DEG), 1e-12);
+      assertNear(f.ez[2], -1, 1e-12);
+      const zxx = cross(f.ez, f.ex); zxx.forEach((v, i) => assertNear(v, f.ey[i], 1e-12));
+    });
+    test('BF → TOOL → BF: 1000 điểm ngẫu nhiên; điểm 50 mm "dưới tool" có z_T = +50', () => {
+      const rng = new Rng(17);
+      for (let i = 0; i < 1000; i++) {
+        const f = toolFrame({ x: rng.range(-1, 1), y: rng.range(-1, 1), z: rng.range(0, 0.5), yaw: rng.range(-Math.PI, Math.PI) });
+        const p = { x: rng.range(-1, 1), y: rng.range(-1, 1), z: rng.range(-0.5, 0.5), yaw: rng.range(-Math.PI, Math.PI) };
+        const back = fromFrame(f, toFrame(f, p));
+        assertNear(back.x, p.x, 1e-9); assertNear(back.y, p.y, 1e-9); assertNear(back.z, p.z, 1e-9);
+        assertNear(angleDiff(back.yaw, p.yaw), 0, 1e-9);
+        assertNear(toFrame(f, { x: f.origin.x, y: f.origin.y, z: f.origin.z - 0.05, yaw: f.theta }).z, 0.05, 1e-12);
+      }
+    });
+    test('hướng phím trục: BASE/USER Rz+ cùng chiều yaw BF, TOOL Rz+ ngược chiều', () => {
+      const dir = (f, axis, sign) => addAxisDirection(f, axis, sign, { x: 0, y: 0, z: 0, yaw: 0 });
+      assertEq(dir(BASE_FRAME, 0, 1).x, 1); assertEq(dir(BASE_FRAME, 1, -1).y, -1); assertEq(dir(BASE_FRAME, 2, 1).z, 1);
+      assertEq(dir(BASE_FRAME, 5, 1).yaw, 1);
+      const user = build(ORG, P(400, 7.735, 40), P(250, 36.6, 40)).frame;
+      assertEq(dir(user, 5, 1).yaw, 1);
+      const tool = toolFrame({ x: 0, y: 0, z: 0, yaw: 0 });
+      assertEq(dir(tool, 5, 1).yaw, -1); assertNear(dir(tool, 2, 1).z, -1, 1e-12);
+    });
+    test('frames.js là toán thuần: không import three / DOM / config', async () => {
+      const src = await (await fetch('../js/kinematics/frames.js')).text();
+      assertTrue(!/from 'three'|\bdocument\.|\bwindow\.|config\.js|localStorage/.test(src));
+    });
+
+    run();
+  </script>
+</body>
+</html>

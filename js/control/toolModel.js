@@ -105,8 +105,10 @@ export class ToolModel {
     const origin = { x: tcp.x, y: tcp.y - holdDrop(p), z: tcp.z };
     const rec = this.cell.findReceptacle(p, origin);
     if (!rec) {
+      // chụp thông tin TRƯỚC khi loại vật: gỡ khỏi model làm mất liên kết thân–nắp
+      const info = { id: p.id, kind: p.kind, isNG: !!p.isNG, hasLid: !!p.lidId };
       this.cell.discard(p);
-      this.events.emit('dropFault', { id: p.id });
+      this.events.emit('dropFault', info);
       return;
     }
     this.cell.commit(p, rec);

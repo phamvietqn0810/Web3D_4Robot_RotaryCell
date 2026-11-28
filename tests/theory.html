@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Tab Nguyên lý (Task 13)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fixture { opacity: 0; position: absolute; left: -9999px; width: 420px; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+  <link rel="stylesheet" href="../css/theme.css">
+  <link rel="stylesheet" href="../css/components.css">
+</head>
+<body style="overflow:auto">
+  <h3>Task 13 — Tab "Nguyên lý": số liệu, FK/IK sống, sơ đồ SVG, tô sáng khâu</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fixture"></div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { MM, DEG, wrapAngle } from '../js/utils/math.js';
+    import { getKin } from '../js/kinematics/robotKin.js';
+    import { dhTable, dhFK, reachRadii } from '../js/kinematics/dh.js';
+    import { explainFK, explainIK } from '../js/ui/docs/fkExplain.js';
+    import { ROBOT_DOCS } from '../js/ui/docs/robotDocs.js';
+    import { MOTOMINI_REF } from '../js/ui/docs/motominiRef.js';
+    import { buildKinDiagram } from '../js/ui/kinDiagram.js';
+    import { workspacePoints } from '../js/ui/workspaceMap.js';
+    import { Tabs } from '../js/ui/tabs.js';
+    import { TabTheory } from '../js/ui/tabTheory.js';
+    import { RobotCell } from '../js/robots/robotCell.js';
+    import { getHighlightMat } from '../js/robots/robotBase.js';
+
+    const IDS = C.ROBOT_IDS;
+    const rng = new Rng(13);
+    const randQ = (id) => {
+      const lim = getKin(C.ROBOTS[id]).limits;
+      return lim.min.map((lo, i) => lo + (lim.max[i] - lo) * rng.next());
+    };
+
+    function make() {
+      const fx = document.getElementById('fixture');
+      fx.replaceChildren();
+      const bar = document.createElement('nav');
+      const views = document.createElement('div');
+      fx.append(bar, views);
+      const sim = new Sim();
+      const highlight = { robot: null, joint: 0 };
+      const tabs = new Tabs(bar, views);
+      const tab = tabs.add({ id: 'theory', label: '4', create: (v) => new TabTheory(v, sim, highlight) });
+      return { sim, highlight, tabs, tab, root: views };
+    }
+    const text = (root, k) => {
+      const n = root.querySelector(`[data-k="${k}"]`);
+      if (!n) throw new Error(`thiếu ô ${k}`);
+      return n.textContent;
+    };
+    const nums = (s) => (s.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    const setQ = (u, id, q) => { const y = u.sim.yrcs[id]; for (let i = 0; i < q.length; i++) y.q[i] = q[i]; };
+
+    section('Động học: bảng DH và diễn giải thay số');
+    test('Bảng DH cho cùng TCP với kin.fk (500 bộ khớp × 4 robot, < 1e-9 m)', () => {
+      for (const id of IDS) {
+        const rows = dhTable(C.ROBOTS[id]);
+        assertEq(rows.length, C.ROBOTS[id].dof);
+        const kin = getKin(C.ROBOTS[id]);
+        for (let n = 0; n < 500; n++) {
+          const q = randQ(id);
+          const a = dhFK(rows, q); const b = kin.fk(q);
+          assertNear(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z), 0, 1e-9, `${id} DH lệch`);
+        }
+      }
+    });
+    test('explainFK (công thức hiển thị) ≡ kin.fk với 500 bộ khớp bất kỳ × 4 robot', () => {
+      for (const id of IDS) {
+        const kin = getKin(C.ROBOTS[id]);
+        for (let n = 0; n < 500; n++) {
+          const q = randQ(id);
+          const a = explainFK(C.ROBOTS[id], q); const b = kin.fk(q);
+          assertNear(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z), 0, 1e-9, `${id} xyz`);
+          assertNear(wrapAngle(a.yaw - b.yaw), 0, 1e-8, `${id} yaw`);
+        }
+      }
+    });
+    test('explainIK tại mọi điểm làm việc: áp dụng được, trùng khớp, 6-DOF đúng J5 = 90° − J2 − J3', () => {
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        for (const row of workspacePoints(id)) {
+          const t = { x: row.x_mm * MM, y: row.y_mm * MM, z: row.z_mm * MM, yaw: C.alignedYaw(cfg) };
+          const r = getKin(cfg).ik(t);
+          assertTrue(r.ok, `${id}:${row.point} IK ${r.error}`);
+          const e = explainIK(cfg, r.q.slice());
+          assertTrue(e.applicable && e.matches, `${id}:${row.point} explainIK không khớp (${e.reason})`);
+          if (cfg.dof === 6) assertNear(wrapAngle(e.q[4] - (Math.PI / 2 - e.q[1] - e.q[2])), 0, 1e-9, 'J5');
+        }
+      }
+    });
+    test('6-DOF không tool-down ⇒ explainIK báo không áp dụng (không NaN)', () => {
+      const q = [0.2, 0.3, 0.1, 0.7, 0.4, 0.2];
+      const e = explainIK(C.ROBOTS.R2, q);
+      assertEq(e.applicable, false);
+      assertTrue(e.reason.length > 0);
+      for (const l of explainFK(C.ROBOTS.R2, q).lines) assertTrue(!/NaN|Infinity/.test(l.sub + l.result), `NaN ở ${l.key}`);
+    });
+    test('reachRadii: tầm max = spec.reach; min dựng lại được bằng quét khoảng cách khi gập hết khuỷu', () => {
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        const r = reachRadii(cfg);
+        assertNear(r.max, cfg.spec.reach, 1e-12, `${id} max`);
+        const s = cfg.spec; const scara = cfg.dof === 4;
+        const [a, b, j, off] = scara ? [s.L1, s.L2, 1, 0] : [s.a2, s.d4, 2, 90];
+        let best = Infinity;
+        for (let d = cfg.limits.min[j]; d <= cfg.limits.max[j] + 1e-9; d += 0.01) {
+          const bend = (d + off) * DEG;
+          best = Math.min(best, Math.hypot(a + b * Math.cos(bend), b * Math.sin(bend)));
+        }
+        assertNear(r.min, best, 1e-4, `${id} min`);
+      }
+    });
+
+    section('Số liệu hiển thị = config.js');
+    test('≥ 30 giá trị trên tab khớp config/kin (4 robot, cả 3 khung nhìn)', () => {
+      const u = make();
+      let checked = 0;
+      const eq = (k, exp, label) => { const got = nums(text(u.root, k)); assertEq(JSON.stringify(got), JSON.stringify(exp), `${label} ${k}`); checked += exp.length; };
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        u.tab.select(id);
+        u.tab.showView('build');
+        const keys = cfg.dof === 4 ? ['L1', 'L2', 'quillStroke', 'armPlaneH', 'toolLength', 'reach'] : ['d1', 'a2', 'd4', 'd6', 'toolLength', 'reach'];
+        for (const k of keys) eq(`spec.${k}`, [+(cfg.spec[k] * 1000).toFixed(3)], id);
+        eq('home', [cfg.home_mm.x, cfg.home_mm.y, cfg.home_mm.z], id);
+        eq('travel', [cfg.zTravel_mm, cfg.hApp_mm], id);
+        eq('baseRadius', [+(cfg.baseRadius * 1000).toFixed(3)], id);
+        for (let i = 0; i < cfg.dof; i++) {
+          const m = cfg.dof === 4 && i === 2 ? 1000 : 1;
+          eq(`lim.${i}`, [cfg.limits.min[i] * m, cfg.limits.max[i] * m], id);
+          eq(`spd.${i}`, [cfg.maxSpeed[i] * m], id);
+        }
+        if (cfg.dof === 6) {
+          MOTOMINI_REF.axes.forEach((a, i) => {
+            eq(`ref.${i}`, [a.min, a.max], id);
+            eq(`refspd.${i}`, [a.speed], id);
+            eq(`model.${i}`, [cfg.limits.min[i], cfg.limits.max[i]], id);
+            eq(`modelspd.${i}`, [cfg.maxSpeed[i]], id);
+          });
+        }
+        u.tab.showView('space');
+        const r = reachRadii(cfg);
+        eq('radius.max', [+(r.max * 1000).toFixed(3)], id);
+        eq('radius.min', [+(r.min * 1000).toFixed(3)], id);
+        eq('radius.safe', [+(r.max * C.MAX_REACH_RATIO * 1000).toFixed(3)], id);
+        for (const row of C.reachReport({ [id]: cfg }).filter((x) => x.variant === 'pick' || x.variant === 'home')) {
+          assertEq(text(u.root, `pt.${row.point}.ratio`), `${(row.ratio * 100).toFixed(1)} %`, `${id} ${row.point}`);
+          eq(`pt.${row.point}.x`, [Number(row.x_mm.toFixed(1))], id);
+          checked++;
+        }
+      }
+      assertTrue(checked >= 30, `chỉ kiểm ${checked}`);
+    });
+    test('% tầm với khớp bảng CLAUDE.md §4.5 (±0.5 %)', () => {
+      const exp = { R1: { P1: 80, S1: 82.5, BIN: 66 }, R2: { LP: 72, S2: 80 }, R4: { S4: 59, C4: 59 } };
+      for (const [id, pts] of Object.entries(exp)) {
+        const rows = workspacePoints(id);
+        for (const [p, v] of Object.entries(pts)) assertNear(rows.find((r) => r.point === p).ratio * 100, v, 0.5, `${id} ${p}`);
+      }
+    });
+    test('Đủ 4 robot: tài liệu, số khớp = dof, 6-DOF có tên S L U R B T, I/O có OT#(3)', () => {
+      for (const id of IDS) {
+        const d = ROBOT_DOCS[id];
+        assertEq(d.joints.length, C.ROBOTS[id].dof);
+        assertTrue(d.io.some((x) => x.sig === 'OT#(3)'), `${id} thiếu DONE`);
+        assertTrue(d.steps.length >= 3 && d.toolPrinciple.length >= 1);
+        if (C.ROBOTS[id].dof === 6) assertEq(d.joints.map((j) => j.yaskawa).join(''), 'SLURBT');
+      }
+    });
+
+    section('FK/IK "sống"');
+    test('50 bộ khớp ngẫu nhiên × 4 robot: số hiển thị = kin.fk (< 0.001 mm; yaw < 0.001°)', () => {
+      const u = make();
+      u.tab.showView('kin');
+      for (const id of IDS) {
+        u.tab.select(id);
+        const kin = getKin(C.ROBOTS[id]);
+        for (let n = 0; n < 50; n++) {
+          const q = randQ(id);
+          setQ(u, id, q);
+          u.tab.update();
+          const t = u.root.querySelector('.th-result').textContent;
+          const [x, y, z, yaw] = nums(t.replace('TCP (BF):', ''));
+          const f = kin.fk(q);
+          assertNear(x, f.x / MM, 0.001, `${id} X`);
+          assertNear(y, f.y / MM, 0.001, `${id} Y`);
+          assertNear(z, f.z / MM, 0.001, `${id} Z`);
+          assertNear(wrapAngle(yaw * DEG - f.yaw) / DEG, 0, 0.001, `${id} yaw`);
+          for (const [k, v] of [['x', f.x], ['y', f.y], ['z', f.z]]) {
+            const res = u.root.querySelector(`[data-eq="${k}"] .th-val`).textContent;
+            assertNear(nums(res)[0], v / MM, 0.001, `${id} dòng ${k}`);
+          }
+        }
+      }
+    });
+    test('Khớp đổi ⇒ dòng thay số cập nhật; tab chỉ đọc Model (q không bị sửa)', () => {
+      const u = make();
+      u.tab.showView('kin');
+      u.tab.select('R2');
+      const before = u.root.querySelector('[data-eq="psi"] .th-sub-num').textContent;
+      const q = u.sim.yrcs.R2.q.slice();
+      u.sim.yrcs.R2.q[1] += 5 * DEG;
+      u.tab.update();
+      assertTrue(u.root.querySelector('[data-eq="psi"] .th-sub-num').textContent !== before, 'không cập nhật');
+      assertNear(u.sim.yrcs.R2.q[1], q[1] + 5 * DEG, 0);
+      for (const i of [0, 2, 3, 4, 5]) assertNear(u.sim.yrcs.R2.q[i], q[i], 0);
+    });
+
+    section('Sơ đồ SVG & đổi robot');
+    test('Sơ đồ SVG đủ khớp J1…Jn + khâu cho cả 2 loại, nhãn kích thước theo spec', () => {
+      for (const id of IDS) {
+        const cfg = C.ROBOTS[id];
+        const svg = buildKinDiagram(cfg);
+        const js = [...svg.querySelectorAll('[data-joint]')].map((n) => Number(n.getAttribute('data-joint'))).sort((a, b) => a - b);
+        assertEq(js.join(), Array.from({ length: cfg.dof }, (_, i) => i + 1).join(), `${id} khớp`);
+        assertTrue(svg.querySelectorAll('[data-link]').length >= (cfg.dof === 4 ? 3 : 4), `${id} thiếu khâu`);
+        const t = svg.textContent;
+        for (const k of cfg.dof === 4 ? ['L1', 'L2', 'armPlaneH'] : ['d1', 'a2', 'd4', 'd6']) {
+          assertTrue(t.includes(String(Math.round(cfg.spec[k] * 1000))), `${id} thiếu nhãn ${k}`);
+        }
+        assertTrue(svg.querySelector('.kd-tcp') !== null, 'thiếu TCP');
+      }
+    });
+    test('Đổi robot ≤ 100 ms ở cả 3 khung nhìn', () => {
+      const u = make();
+      for (const v of ['build', 'kin', 'space']) {
+        u.tab.showView(v);
+        for (const id of [...IDS, ...IDS]) {
+          const t0 = performance.now();
+          u.tab.select(id);
+          assertTrue(performance.now() - t0 < 100, `${v} ${id} ${(performance.now() - t0).toFixed(1)} ms`);
+        }
+      }
+    });
+    test('100 lần đổi robot/khung: không đăng ký thêm listener, số DOM node không tăng', () => {
+      const u = make();
+      const orig = EventTarget.prototype.addEventListener;
+      let segCount = 0;
+      const count = () => u.root.querySelectorAll('*').length;
+      const views = ['build', 'kin', 'space'];
+      for (let i = 0; i < 6; i++) { u.tab.showView(views[i % 3]); u.tab.select('R1'); }
+      const base = {};
+      for (const v of views) { u.tab.showView(v); u.tab.select('R1'); base[v] = count(); }
+      EventTarget.prototype.addEventListener = function patched(...a) { segCount++; return orig.apply(this, a); };
+      try {
+        for (let i = 0; i < 100; i++) { u.tab.showView(views[i % 3]); u.tab.select(IDS[i % 4]); }
+      } finally {
+        EventTarget.prototype.addEventListener = orig;
+      }
+      assertEq(segCount, 0, 'listener đăng ký thêm');
+      for (const v of views) { u.tab.showView(v); u.tab.select('R1'); assertEq(count(), base[v], `${v} DOM`); }
+    });
+
+    section('Tô sáng khâu');
+    test('Rê chuột vào hàng khớp / sơ đồ ⇒ ghi highlight; rời đi hoặc ẩn tab ⇒ bỏ', () => {
+      const u = make();
+      u.tab.select('R3');
+      const row = u.root.querySelector('.th-joints [data-joint="3"]');
+      row.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      assertEq(`${u.highlight.robot}/${u.highlight.joint}`, 'R3/3');
+      assertTrue(row.classList.contains('hl'));
+      // di chuyển giữa các con trong cùng hàng vẫn giữ
+      row.firstChild.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: row.lastChild }));
+      assertEq(u.highlight.joint, 3);
+      row.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: u.root }));
+      assertEq(u.highlight.joint, 0);
+      assertEq(u.highlight.robot, null);
+      u.tab.showView('kin');
+      u.root.querySelector('.kd-hit[data-joint="5"] .kd-joint, .kd-hit[data-joint="5"] *').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      assertEq(u.highlight.joint, 5);
+      u.tab.onHide();
+      assertEq(u.highlight.joint, 0);
+    });
+    test('Mesh: bật/tắt đúng khâu cho cả 4 robot; vật liệu gốc khôi phục, không bị sửa; q không đổi', () => {
+      const sim = new Sim();
+      const scene = new THREE.Scene();
+      const cell = new RobotCell({ yrcs: sim.yrcs, scene });
+      const hl = getHighlightMat();
+      const mats = (robot) => {
+        const out = new Map();
+        robot.rig.traverse((o) => { if (o.isMesh) out.set(o, o.material); });
+        return out;
+      };
+      for (const id of IDS) {
+        const robot = cell.robots[id];
+        const before = mats(robot);
+        const q = sim.yrcs[id].q.slice();
+        const seen = new Set();
+        for (let j = 1; j <= C.ROBOTS[id].dof; j++) {
+          cell.applyHighlight({ robot: id, joint: j });
+          const lit = [...mats(robot)].filter(([, m]) => m === hl).map(([o]) => o);
+          assertTrue(lit.length > 0, `${id} J${j} không sáng mesh nào`);
+          for (const o of lit) { assertTrue(!seen.has(o), `${id} J${j} trùng khâu khác`); seen.add(o); }
+          for (const other of IDS.filter((x) => x !== id)) {
+            assertEq([...mats(cell.robots[other]).values()].filter((m) => m === hl).length, 0, `${other} bị sáng lây`);
+          }
+        }
+        cell.applyHighlight({ robot: null, joint: 0 });
+        for (const [o, m] of mats(robot)) assertTrue(m === before.get(o), `${id} không khôi phục vật liệu`);
+        for (const m of before.values()) if (m.emissive) assertEq(m.emissive.getHex(), 0, `${id} vật liệu gốc bị sửa`);
+        assertEq(sim.yrcs[id].q.join(), q.join(), `${id} q bị đổi`);
+      }
+    });
+    test('Tô sáng khâu J2 R2 là đúng các mesh con của nhóm J2 (không gồm J3)', () => {
+      const sim = new Sim();
+      const cell = new RobotCell({ yrcs: sim.yrcs, scene: new THREE.Scene() });
+      const robot = cell.robots.R2;
+      cell.applyHighlight({ robot: 'R2', joint: 2 });
+      const direct = robot.g2.children.filter((c) => c.isMesh);
+      assertTrue(direct.length >= 2);
+      for (const m of direct) assertTrue(m.material === getHighlightMat(), 'mesh J2 không sáng');
+      for (const m of robot.g3.children.filter((c) => c.isMesh)) assertTrue(m.material !== getHighlightMat(), 'J3 bị sáng');
+    });
+
+    section('Kiến trúc');
+    test('kinematics/dh.js không import THREE/DOM; các tệp mới ≤ 400 dòng', async () => {
+      const files = ['kinematics/dh.js', 'ui/tabTheory.js', 'ui/kinDiagram.js', 'ui/workspaceMap.js', 'ui/svg.js', 'ui/docs/robotDocs.js', 'ui/docs/fkExplain.js', 'ui/docs/motominiRef.js'];
+      for (const f of files) {
+        const src = await (await fetch(`../js/${f}`)).text();
+        assertTrue(src.split('\n').length <= 400, `${f} > 400 dòng`);
+        if (f.startsWith('kinematics') || f === 'ui/docs/fkExplain.js') {
+          assertTrue(!/from ['"]three|document\./.test(src), `${f} dùng THREE/DOM`);
+        }
+        assertTrue(!/innerHTML/.test(src), `${f} dùng innerHTML`);
+      }
+    });
+
+    run();
+  </script>
+</body>
+</html>

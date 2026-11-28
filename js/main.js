@@ -1,7 +1,7 @@
 // Điểm khởi động: nối các lớp lại với nhau + vòng lặp. KHÔNG chứa logic nghiệp vụ.
 //   Model (control/Sim: PLC + 4 YRC + cellModel + mâm + băng tải + UDP mock)  ──đọc──►  View (scene/, robots/)  +  UI (ui/)
 import * as THREE from 'three';
-import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS } from './config.js';
+import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS, TEACH } from './config.js';
 import { FixedStepper } from './utils/fixedStepper.js';
 import { FpsMeter } from './utils/fpsMeter.js';
 import { SceneManager } from './scene/sceneManager.js';
@@ -23,7 +23,11 @@ import { Tabs } from './ui/tabs.js';
 import { TabOverview } from './ui/tabOverview.js';
 import { TabJog } from './ui/tabJog.js';
 import { TabInform } from './ui/tabInform.js';
+import { TabTheory } from './ui/tabTheory.js';
+import { TabSource } from './ui/tabSource.js';
 import { Hud, showErrorOverlay } from './ui/hud.js';
+import { Pendant } from './ui/pendant/pendant.js';
+import { PanelToggle } from './ui/panelToggle.js';
 
 const params = new URLSearchParams(window.location.search);
 const DEBUG = params.has('debug') && params.get('debug') !== '0';
@@ -33,6 +37,13 @@ const UI_PERIOD = 0.1; // s — DOM cập nhật tối đa 10 Hz
 window.addEventListener('error', (e) => showErrorOverlay(e.error || new Error(e.message)));
 window.addEventListener('unhandledrejection', (e) => showErrorOverlay(e.reason || new Error('Promise bị từ chối')));
 
+/** Nơi lưu bền dữ liệu dạy trên trang thật (tiêm vào Model; lỗi truy cập do TeachStore bắt và báo). */
+const teachStorage = {
+  load: () => window.localStorage.getItem(TEACH.STORAGE_KEY),
+  save: (text) => window.localStorage.setItem(TEACH.STORAGE_KEY, text),
+  backup: (text) => window.localStorage.setItem(`${TEACH.STORAGE_KEY}.bak`, text),
+};
+
 function boot() {
   validateLayout(); // ném LayoutError nếu bố cục vi phạm → overlay đỏ, không chạy mô phỏng
 
@@ -40,7 +51,7 @@ function boot() {
   const viewport = document.getElementById('viewport');
 
   // ── Model ──
-  const sim = new Sim({ seed: SEED });
+  const sim = new Sim({ seed: SEED, storage: teachStorage });
 
   // ── Cảnh 3D (View) ──
   const sm = new SceneManager(canvas, viewport);
@@ -84,9 +95,21 @@ function boot() {
   const controlBar = new ControlBar(viewport, sim, stepper);
   const cameraBar = new CameraBar(viewport, rig, sim);
   const tabs = new Tabs(document.getElementById('tab-bar'), document.getElementById('tab-views'));
-  tabs.add({ id: 'overview', label: '1 · Tổng quan & I/O', tip: 'Bộ đếm, I/O PLC, giám sát UDP', create: (v) => new TabOverview(v, sim) });
+  const highlight = { robot: null, joint: 0 };   // trạng thái tô sáng khâu: UI ghi, View đọc
+  tabs.add({ id: 'overview', label: '1 · Tổng quan', tip: 'Bộ đếm, I/O PLC, giám sát UDP', create: (v) => new TabOverview(v, sim) });
   tabs.add({ id: 'jog', label: '2 · Jog & FK', tip: 'Điều khiển tay + động học thuận', create: (v) => new TabJog(v, sim) });
   tabs.add({ id: 'inform', label: '3 · INFORM', tip: 'Giám sát chương trình INFORM', create: (v) => new TabInform(v, sim) });
+  tabs.add({ id: 'theory', label: '4 · Nguyên lý', tip: 'Cấu tạo, động học, không gian làm việc từng robot', create: (v) => new TabTheory(v, sim, highlight) });
+  tabs.add({ id: 'source', label: '5 · Mã nguồn', tip: 'Mã nguồn điều khiển từng robot + tải tệp .JBI', create: (v) => new TabSource(v, sim) });
+  const pendant = new Pendant(viewport, sim.pendant);
+  const pendantBtn = document.getElementById('hd-pendant');
+  pendantBtn.addEventListener('click', () => { pendant.toggle(); pendantBtn.blur(); });
+  const panelToggle = new PanelToggle({
+    main: document.getElementById('app-main'),
+    edge: document.getElementById('panel-edge'),
+    chip: document.getElementById('hd-scada'),
+    onChange: () => { sm.resize(); pendant.reclamp(); },   // camera + renderer theo bề rộng mới, ngay trong khung này
+  });
   const helpEl = document.getElementById('help-overlay');
   const debugPanel = new DebugPanel(document.getElementById('debug-panel'), [
     '── Vùng & điểm làm việc (T = Three m; BF = mm) ──',
@@ -110,7 +133,7 @@ function boot() {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'Escape') { helpEl.hidden = true; return; }
     if (e.shiftKey && /^Digit[1-4]$/.test(e.code)) {
-      sim.setup.prepare(Number(e.code.slice(5)));
+      if (!sim.pendant.enable.key) sim.setup.prepare(Number(e.code.slice(5)));   // Shift đang là Enable ⇒ không đặt vật
       return;
     }
     const key = e.key.toLowerCase();
@@ -121,6 +144,7 @@ function boot() {
       case 'x': sim.io.pulse('DI_01'); break;
       case 'e': controlBar.toggleEstop(); break;
       case 'h': helpEl.hidden = !helpEl.hidden; break;
+      case 'p': pendant.toggle(); break;
       case 'c': sim.io.pulse('DI_03'); break;
       case 'a': sim.demo.toggle(); break;
       case 'z': {
@@ -141,6 +165,8 @@ function boot() {
     hud.update({ fps: fpsMeter.fps, speed: stepper.speed, tableText: tableText(), camLabel: camLabel(), sim });
     controlBar.update();
     tabs.update({ fps: fpsMeter.fps });
+    pendant.update();
+    pendantBtn.classList.toggle('active', pendant.visible);
     const info = sm.renderer.info;
     const p = sm.camera.position;
     const plc = sim.plc;
@@ -175,6 +201,7 @@ function boot() {
       stepper.advance(dt, simStep);
       table.sync();
       robotCell.sync(dt);
+      robotCell.applyHighlight(highlight);
       products.sync();
       infeedView.update(sim.infeed);
       outfeedView.update(sim.outfeed);
@@ -204,7 +231,7 @@ function boot() {
   if (DEBUG) {
     window.__cell = {
       sim, sm, floorDeck, table, zones, rig, stepper, simStep, fixtures, products, infeedView, outfeedView, robotCell,
-      controlBar, cameraBar, tabs, hud,
+      controlBar, cameraBar, tabs, hud, highlight, pendant, panelToggle,
     };
   }
 }

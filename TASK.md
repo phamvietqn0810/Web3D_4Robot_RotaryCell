@@ -1,7 +1,7 @@
-﻿# TASK.md — Kế hoạch 12 nhiệm vụ: Web 3D Digital Twin 4 Robot + Mâm xoay
+# TASK.md — Kế hoạch 18 nhiệm vụ (Giai đoạn 1: 1–12, Giai đoạn 2: 13–18): Web 3D Digital Twin 4 Robot + Mâm xoay
 
 > Đọc **CLAUDE.md** trước khi làm bất kỳ task nào (kiến trúc, hệ trục, bảng tọa độ, quy tắc).
-> Làm **tuần tự Task 1 → 12**. Chỉ đánh dấu `[x]` khi **toàn bộ tiêu chí kiểm thử** của task đạt **và** mọi test của các task trước vẫn xanh.
+> Làm **tuần tự Task 1 → 18** (Giai đoạn 1: Task 1–12 đã xong; Giai đoạn 2: Task 13–18, theo sơ đồ phụ thuộc bên dưới). Chỉ đánh dấu `[x]` khi **toàn bộ tiêu chí kiểm thử** của task đạt **và** mọi test của các task trước vẫn xanh.
 > Mọi con số tọa độ/kích thước dẫn chiếu tới **CLAUDE.md §4**. Cấm tự đặt số mới ngoài `js/config.js`.
 
 ## Bảng theo dõi
@@ -19,9 +19,15 @@
 | 9 | PLC MP3300: I/O, interlock, tuần tự mâm xoay/băng tải (headless) | Phối hợp | 8 | `[x]` |
 | 10 | Tích hợp toàn chu trình: phế phẩm, thùng 2×2, AUTO DEMO, tốc độ, UDP mock | Phối hợp | 9 | `[x]` |
 | 11 | Khung SCADA/HMI + Tab 1 Tổng quan + giám sát UDP | Giao diện | 10 | `[x]` |
-| 12 | Tab 2 Jog/FK + Tab 3 INFORM + hoàn thiện & kiểm thử tổng | Giao diện 
+| 12 | Tab 2 Jog/FK + Tab 3 INFORM + hoàn thiện & kiểm thử tổng | Giao diện | 11 | `[x]` |
+| 13 | Tab "Nguyên lý" từng robot: sơ đồ động học, FK/IK sống, không gian làm việc | Giai đoạn 2 — Học & lập trình | 12 | `[x]` |
+| 14 | Trình xem mã nguồn theo robot + xuất tệp `.JBI` | Giai đoạn 2 | 13 | `[x]` |
+| 15 | Mở rộng ngôn ngữ INFORM (tập lệnh Bảng 4 tài liệu TN) + biến B/I/D | Giai đoạn 2 | 12 | `[x]` |
+| 16 | Teach Pendant ảo: chế độ, servo/Enable, hệ toạ độ JOINT/BASE/TOOL/USER, tốc độ tay | Giai đoạn 2 | 13, 15 | `[x]` |
+| 17 | Teaching: dạy điểm P###, soạn job (INSERT/MODIFY/DELETE), lưu/nạp | Giai đoạn 2 | 16 | `[ ]` |
+| 18 | Chạy thử/Play job người dùng, xem trước quỹ đạo (ghost), triển khai có kiểm chứng | Giai đoạn 2 | 17 | `[ ]` |
 
-Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12`
+Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12` · Giai đoạn 2: `12 → 13 → 14` · `12 → 15` · `13, 15 → 16 → 17 → 18`
 
 ## Quy ước kiểm thử chung (áp dụng mọi task)
 
@@ -325,6 +331,162 @@ Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 
 
 ---
 
+# GIAI ĐOẠN 2 — Học & lập trình từng cánh tay robot (đề xuất, tham chiếu `All_TN-Robot.pdf`)
+
+> **Mục tiêu chung:** biến Digital Twin thành "phòng thí nghiệm ảo" bám theo 5 bài TN Kỹ thuật Robot (ĐHBK TPHCM):
+> xem **nguyên lý** và **mã nguồn** của từng robot, và **lập trình/teaching** từng cánh tay bằng một **Teach Pendant ảo**
+> mô phỏng YRC1000micro (Bài 1: TEACH → PROGRAM → TEST → PLAY).
+>
+> **Nguyên tắc giữ nguyên hiến pháp:**
+> - Điểm **P001–P099** (điểm "nhà máy") vẫn **sinh từ `config.js`**, chỉ đọc, chu trình PLC luôn dùng chúng. Điểm dạy của người
+>   dùng nằm ở **P100–P199** trong một kho riêng (`teachStore`), không bao giờ ghi đè `config.js` (xem "Ghi chú quyết định").
+> - Teaching chỉ được làm khi PLC `IDLE` và robot ở chế độ **TEACH**; `zoneGuard`, giới hạn khớp, AABB vùng vẫn áp dụng.
+> - Model mới nằm ở `control/teach/`, `control/inform/`, `kinematics/frames.js` (không DOM/THREE); UI ở `ui/`; mesh ở `scene/`.
+> - Trước khi bắt đầu Task 13: cập nhật CLAUDE.md §2 (thư mục mới), §6.4 (tập lệnh INFORM mở rộng), §7 (tab mới + cửa sổ Pendant) — **đã làm**.
+> - Mỗi task có trang test riêng (`tests/<tên>.html`, xem Task 18) và phải thêm vào `tests/all.html` ngay khi xong.
+
+## Task 13 — Tab "Nguyên lý" từng robot
+
+**Mục tiêu:** người học chọn R1…R4 và hiểu robot đó *hoạt động thế nào*: cấu tạo, quy ước khớp, động học, đầu công tác, vai trò trong chu trình.
+
+**Việc cần làm**
+- [x] `ui/docs/robotDocs.js`: nội dung (dữ liệu, tiếng Việt) cho từng robot — loại robot, số bậc tự do, vai trò trạm, nguyên lý đầu công tác (hút chân không / kẹp 2 ngón / vít-laser / giác hút), bảng I/O `IN#/OT#`, các bước job. Số liệu kỹ thuật **đọc từ `config.js`** (không chép số).
+- [x] Bảng đối chiếu tên trục Yaskawa **S, L, U, R, B, T ↔ J1…J6** và thông số MotoMINI thật (Bảng 1 Bài 1: tầm với 350 mm, giới hạn S ±170°, L −85…+90°, U −50…+90°, R ±140°, B −30…+210°, T ±360°) **so với mô hình rút gọn** của dự án (a1 = 0, cổ tay cầu, tool hướng xuống) — nêu rõ chỗ khác và lý do.
+- [x] `ui/kinDiagram.js`: vẽ **sơ đồ động học SVG** (khâu/khớp, trục quay, chiều dương) sinh từ `spec` (L1/L2 hoặc d1/a2/d4/d6); bảng tham số kiểu DH.
+- [x] Khối **FK/IK "sống"**: hiển thị công thức (SCARA: `x = L1·cosJ1 + L2·cos(J1+J2)`, …; 6-DOF: tâm cổ tay, `ψ = J2 + J3`, `J5 = 90° − J2 − J3`, `yaw = J1 − J6`) và **thay số bằng khớp hiện tại** (≤ 10 Hz) — kết quả phải khớp `kin.fk`.
+- [x] Hình chiếu bằng **không gian làm việc** (vòng tầm với tối thiểu/tối đa, vùng AABB, các điểm làm việc §4.5 kèm % tầm với).
+- [x] Tô sáng 3D: rê chuột vào một khớp trong bảng ⇒ link tương ứng trên mesh phát sáng (View đọc trạng thái `highlight`, không đổi model).
+
+**Tiêu chí kiểm thử**
+1. Mọi giá trị số trên tab = giá trị trong `config.js`/`kin` (test so sánh ≥ 30 giá trị, 4 robot).
+2. Khối FK sống: với 50 bộ khớp ngẫu nhiên, số hiển thị = `kin.fk(q)` (sai số < 0.001 mm).
+3. Sơ đồ SVG dựng đủ khâu/khớp cho cả 2 loại robot; đổi robot ≤ 100 ms; không rò listener sau 100 lần đổi.
+4. Tô sáng khớp bật/tắt đúng link; FPS ≥ 55.
+
+## Task 14 — Trình xem mã nguồn theo robot + xuất `.JBI`
+
+**Mục tiêu:** xem được *code thật* điều khiển từng robot: chương trình INFORM, động học, quỹ đạo, mesh, đầu công tác.
+
+**Việc cần làm**
+- [x] `ui/sourceManifest.js`: ánh xạ robot → danh sách tệp (VD R1: `programs/r1.js`, `kinematics/scaraKin.js`, `kinematics/trajectory.js`, `robots/scara4.js`, `robots/tools/vacuumHead.js`, `control/toolModel.js`, `control/yrc.js`; R2/R3/R4 tương tự với `sixDofKin.js`, `robot6dof.js`, tool tương ứng).
+- [x] `ui/tabSource.js` + `ui/codeView.js`: nạp tệp bằng `fetch()` cùng origin (chạy qua `http.server`), hiển thị số dòng, **tô màu cú pháp tự viết** (JS + INFORM, không thư viện ngoài), danh sách hàm/class để nhảy tới, ô tìm kiếm. Dựng DOM một lần khi chọn tệp (không cập nhật trong vòng lặp).
+- [x] **`codeView.js` giữ tối giản, < 120 dòng:** chỉ tách theo dòng bằng một biểu thức chính quy duy nhất cho 4 loại token (chú thích, chuỗi, số, từ khoá — bảng từ khoá JS và INFORM là hai mảng hằng); không phân tích cú pháp đầy đủ, không tô theo ngữ cảnh. Danh sách hàm/tìm kiếm/liên kết chéo đặt ở `tabSource.js`, không nhồi vào `codeView.js`.
+- [x] Liên kết chéo: từ một dòng INFORM (`MOVL`, `MOVJ`, `DOUT`) bấm "xem hiện thực" ⇒ mở đúng hàm (`MoveL`, `MoveJ`, `_setOut`) trong trình xem.
+- [x] `control/inform/jbi.js` (hàm thuần): **xuất job ra định dạng tệp `.JBI` của YRC** (`/JOB`, `//NAME`, `//POS`, `///NPOS`, `C00000=…`, `//INST`, `NOP … END`) và nạp ngược `.JBI` đơn giản; nút "Tải .JBI" (Blob, do người dùng bấm).
+
+**Tiêu chí kiểm thử**
+1. Mỗi robot mở được mọi tệp trong manifest, nội dung = tệp gốc (so sánh độ dài/hash).
+2. `jbi.js`: xuất → nạp lại 4 job gốc cho ra đúng chuỗi lệnh và đúng toạ độ P### (sai số < 0.001 mm).
+3. Trang báo lỗi rõ ràng (không văng) khi mở qua `file://` hoặc tệp không tồn tại.
+4. `codeView.js` < 120 dòng (test quét mã đếm dòng); tô màu đúng 4 loại token trên một tệp mẫu JS và một job INFORM; mở tệp 400 dòng ≤ 100 ms.
+
+## Task 15 — Mở rộng ngôn ngữ INFORM (theo Bảng 4, Bài 1)
+
+**Mục tiêu:** hỗ trợ đủ tập lệnh sinh viên dùng ở phòng TN để chương trình người dùng viết ra "giống thật".
+
+**Việc cần làm**
+- [x] `parser.js`/`interpreter.js` thêm: `PULSE OT#(n) T=s` · `WAIT IN#(n)=ON T=s` (hết giờ ⇒ chạy tiếp, cờ `$TIMEOUT`) · `DIN B### IN#(n)` · `SET/ADD/SUB/INC/DEC` trên biến `B###/I###/D###` · `IF (…) THEN / ELSEIF / ELSE / ENDIF` · `CALL JOB:X IF IN#(n)=…` · `RET [IF …]` · `PAUSE [IF …]` · `SPEED VJ=` · tham số `PL=0…8` (đọc được; PL > 0 = làm mượt góc, hiện thực đơn giản hoặc bỏ qua có cảnh báo) · `MOVC` (cung tròn qua 3 điểm, nội suy TCP + IK từng bước) · `MOVL … UNTIL IN#(n)=ON`.
+- [x] Toán tử logic **`AND B### B###` / `OR B### B###`** (kết quả ghi vào biến thứ nhất, như Bảng 4) và gán điểm **`SET P### P###`** (chỉ được ghi vào điểm người dùng P100–P199; đích là P001–P099 ⇒ lỗi parse "điểm nhà máy chỉ đọc").
+- [x] **Điều kiện so sánh biến** dùng chung cho `JUMP … IF`, `CALL … IF`, `RET IF`, `PAUSE IF` và `IF (…) THEN / ELSEIF (…)`: vế trái là `IN#(n)` hoặc biến `B###/I###/D###`; toán tử `=`, `<>`, `<`, `>`; vế phải là hằng số hoặc biến cùng kiểu (VD `JUMP *TANG2 IF I000=1`, `IF (I000<4) THEN`) — đủ để viết bài **đếm tầng** (Yêu cầu 2.2b Bài 1). `IN#` chỉ cho `=` với `ON/OFF`. Kiểm khớp `IF/ELSEIF/ELSE/ENDIF` lồng nhau lúc parse (thiếu `ENDIF` ⇒ lỗi đúng số dòng).
+- [x] **Chống treo vòng lặp:** giới hạn số lệnh *không tốn thời gian* (NOP, nhãn, chú thích, DOUT, SET/ADD/…, JUMP, IF, CALL/RET) được chạy trong **một bước `SIM_DT`** = hằng `INFORM.MAX_INSTR_PER_STEP` trong `config.js` (mặc định 2000, thay hằng cục bộ hiện tại trong `interpreter.js`). Vượt ngưỡng ⇒ `status = ERROR`, mã lỗi **`LOOP_LIMIT`** kèm số dòng đang chạy, robot dừng (không treo trình duyệt), ghi alarm.
+- [x] Lỗi của bộ thông dịch có **mã lỗi** (`LOOP_LIMIT`, `NO_JOB`, `MOVE_FAILED`, `STACK_OVERFLOW` khi `CALL` lồng quá 16 tầng…) để UI/test kiểm được mà không so chuỗi.
+- [x] `control/inform/variables.js`: vùng biến B000–B099, I000–I099, D000–D099 mỗi robot; hiển thị ở tab INFORM.
+- [x] Giữ nguyên hành vi 4 job gốc (hồi quy).
+
+**Tiêu chí kiểm thử**
+1. Mỗi lệnh mới có ≥ 2 test hợp lệ + ≥ 1 test lỗi đúng số dòng; parser không bao giờ ném ngoại lệ.
+2. `PULSE OT#(1) T=0.50` giữ ON đúng 0.5 s mô phỏng ± 1 bước ở mọi `simSpeed`; `WAIT … T=` hết giờ đúng hạn.
+3. `MOVC`: 1000 mẫu nằm trên đường tròn qua 3 điểm, sai lệch < 0.05 mm; không bước nào `|Δq| > maxJointStep`.
+4. Điều kiện: bảng chân trị đủ 4 toán tử × 3 kiểu biến (hằng và biến ở vế phải) cho cả `JUMP`, `CALL`, `IF/ELSEIF/ELSE`; `AND/OR` trên B đúng bảng chân trị; `SET P100 P001` sao chép đúng toạ độ (< 0.001 mm), `SET P001 P100` bị từ chối.
+5. Chương trình `*L` / `JUMP *L` (vòng lặp không chặn) ⇒ `ERROR` mã `LOOP_LIMIT` ngay trong bước đầu, đúng số dòng, các robot khác vẫn chạy; vòng đếm 1000 lần có `TIMER` bên trong chạy bình thường.
+6. Toàn bộ test cũ (`inform`, `plc`, `soak`) vẫn xanh.
+
+## Task 16 — Teach Pendant ảo (vận hành tay)
+
+**Mục tiêu:** cửa sổ Pendant nổi (kéo/đóng được, ~720 px, mỗi lần gắn 1 robot) mô phỏng bộ lập trình cầm tay YRC1000micro.
+
+**Việc cần làm**
+- [x] `control/teach/pendantModel.js` (Model): công tắc chế độ **TEACH / PLAY / REMOTE** (REMOTE = PLC điều khiển như hiện tại; TEACH/PLAY chỉ vào được khi PLC `IDLE`); **SERVO ON READY + Enable Switch 3 nấc** (thả / giữ nhẹ / bóp mạnh — chỉ "giữ nhẹ" mới cấp servo; thả nút ⇒ servo OFF ngay); **COORD** JOINT → BASE (Descartes BF) → TOOL → USER; **MANUAL SPEED** INCH (mỗi lần bấm 0.1 mm / 0.1°) → LOW → MED → HIGH + phím HIGH SPEED; giới hạn tốc độ TCP ở TEACH ≤ 250 mm/s (như chế độ T1 thực tế).
+- [x] Jog Descartes: X±, Y±, Z±, Rz± theo BF / TOOL / USER bằng IK từng bước (6-DOF giữ tool hướng xuống ⇒ Rx/Ry khóa, hiển thị lý do); dùng lại `YRC.jogTo` để giữ kiểm giới hạn + AABB.
+- [x] **Thao tác Enable Switch trên bàn phím + chuột:** giữ phím **`Shift`** = nấc giữa (servo ON) trong lúc tay kia bấm/giữ phím trục bằng chuột; thả `Shift` = nấc 1 (servo OFF ngay); `Shift` + phím **`Ctrl`** (hoặc bấm đúp `Shift` trong 300 ms thực) = nấc 3 "bóp mạnh" (servo OFF, phải thả hết rồi giữ lại mới bật được). Mất focus cửa sổ (`blur`) ⇒ coi như thả. Nút **🔒 Giữ Enable** (bật/tắt) cho người chỉ dùng chuột: khoá nấc giữa tạm thời, **tự nhả sau 60 s mô phỏng không thao tác**, khi đổi chế độ/robot, khi E-Stop, và không dùng được ở PLAY/REMOTE; trạng thái khoá hiện rõ (viền vàng nhấp nháy).
+- [x] `kinematics/frames.js` (toán thuần): User Frame từ 3 điểm dạy **ORG / XX / XY**, đổi toạ độ BF ↔ USER, Tool Frame theo yaw tool.
+  - Vì mô hình 6-DOF khoá `tool-down` (chỉ có Rz), User Frame luôn **nằm ngang**: chiếu `XX`, `XY` lên mặt phẳng `Z = Z_ORG` trước khi tính; trục X_U = hướng ORG→XX' (đã chiếu), Z_U = +Z_BF, Y_U = Z_U × X_U (luôn tay phải); `XY'` dùng để kiểm hướng: thành phần của ORG→XY' vuông góc X_U (Gram–Schmidt) phải cùng chiều Y_U. Khung chỉ gồm gốc + góc xoay θ quanh Z.
+  - **Kiểm tra và trả lỗi** (không bao giờ NaN): `|ORG→XX'| < 5 mm` ⇒ `POINTS_COINCIDENT`; `XY'` trùng ORG hoặc nằm trên đường ORG–XX' (khoảng cách tới đường < 5 mm, tức gần như thẳng hàng) ⇒ `POINTS_COLLINEAR`; XY' ở phía Y_U âm ⇒ cảnh báo "XY nằm phía Y âm — khung vẫn giữ tay phải (Y_U = Z × X)". Ngưỡng 5 mm đặt trong `config.js → TEACH.FRAME_MIN_MM`.
+- [x] `ui/pendant/pendant.js` + `css/pendant.css`: vùng phím (Axis keys, COORD, FAST/SLOW, SERVO, Enable giữ chuột/phím `Shift` + nút 🔒 Giữ Enable), thanh trạng thái (biểu tượng hệ toạ độ, tốc độ, chế độ, trạng thái chạy như Bảng 3 Bài 1), **Main menu**: JOB · VARIABLE (Position) · IN/OUT (bật/tắt `OT#` bằng tay như Hình 10) · ROBOT (Work Home Pos).
+- [x] Phím tắt bàn phím cho Axis keys khi Pendant có focus.
+
+**Tiêu chí kiểm thử**
+1. Jog BASE X+ 10 mm: TCP dịch đúng +10 mm theo X_BF (sai số < 0.01 mm), Y/Z/Rz không đổi (< 0.01 mm / 0.01°); TOOL và USER tương tự với khung xoay 30°.
+2. Thả Enable Switch (thả `Shift`, `blur`, bóp mạnh) giữa lúc jog ⇒ servo OFF, khớp đứng yên trong ≤ 1 bước; sau "bóp mạnh" giữ lại `Shift` không bật được tới khi thả hết.
+3. Nút 🔒 Giữ Enable: jog được chỉ bằng chuột; tự nhả sau 60 s mô phỏng không thao tác, khi đổi robot/chế độ và khi E-Stop; bị khoá ở PLAY/REMOTE.
+4. `frames.js`: 3 điểm thẳng hàng, trùng nhau, cách nhau < 5 mm ⇒ đúng mã lỗi, không NaN; XX/XY có Z khác ORG ⇒ khung vẫn nằm ngang (Z_U = (0,0,1) ± 1e-12); khứ hồi BF → USER → BF sai số < 1e-9 trên 1000 điểm ngẫu nhiên.
+5. Không vào được TEACH/PLAY khi PLC `RUN`; jog không bao giờ gây `ZONE VIOLATION` (thử 500 lệnh jog ngẫu nhiên).
+6. Tốc độ TCP đo được ở HIGH ≤ 250 mm/s; INCH dịch đúng 0.1 mm/lần.
+
+### Bổ sung sau Task 16 (người dùng yêu cầu) — Thu gọn / mở rộng bảng SCADA/HMI
+
+- [x] Nút gạt `❯` / `❮` ở mép trái panel SCADA (khi đã ẩn thì nằm ở mép phải vùng 3D) và chip bật/tắt `SCADA` trên Header, cạnh chip `TEACH PENDANT`.
+- [x] Ẩn panel bằng CSS (**không** xoá node khỏi DOM); vùng canvas 3D lấp đầy chiều ngang và gọi `SceneManager.resize()` (camera + renderer) để không méo tỉ lệ. Cửa sổ Pendant được kẹp lại trong vùng 3D khi vùng này hẹp lại.
+
+**Kết quả:** `tests/panel.html` 11/11; `tests/all.html` 363 PASS, 0 FAIL. Trang chính 1366×768, bấm chuột thật cả hai nút: vùng 3D 946 ↔ 1366 px, `camera.aspect` khớp canvas, console sạch. Tệp mới: `js/ui/panelToggle.js`; kiểu `.hd-btn` chuyển từ `pendant.css` sang `layout.css`. Trạng thái thu gọn không được lưu qua lần tải lại trang; chưa gán phím tắt.
+
+**Tiêu chí kiểm thử** (`tests/panel.html`, nạp trang thật trong khung 1366×768): ẩn ⇒ canvas rộng 1366 px, hiện ⇒ 946 px; `camera.aspect` = tỉ lệ canvas và kích thước renderer = kích thước vùng 3D ở cả hai trạng thái; số node trong panel không đổi; `tests/all.html` 0 lỗi.
+
+## Task 17 — Teaching: dạy điểm & soạn job
+
+**Mục tiêu:** làm đúng quy trình Bài 1 §4.2: **Teach** điểm → **Program** job → lưu lại.
+
+**Việc cần làm**
+- [x] `control/teach/teachStore.js` (Model): mỗi robot có bảng điểm người dùng **P100–P199** `{x,y,z,rz}` (BF, mm, °) + danh sách job người dùng (tên, mảng dòng INFORM); bộ lưu trữ **tiêm vào** (adapter `localStorage` ở `main.js`, bộ nhớ trong RAM khi test headless). Mỗi điểm khi lưu được kiểm: IK giải được, trong giới hạn khớp, TCP trong vùng AABB, ≤ 85 % tầm với.
+- [x] Màn **Position Variable**: danh sách P### (P001–P099 nhãn "nhà máy", chỉ đọc; P100+ sửa được), `MODIFY + ENTER` ghi pose hiện tại vào điểm đang chọn, `Clear data`, `FWD` tới điểm (MOVJ tốc độ tay).
+- [x] Màn **Job editor** giống pendant: cột địa chỉ `0000…` + cột lệnh + **dòng buffer**; **INFORM LIST** chọn lệnh theo nhóm MOTION / INOUT / CONTROL / ARITH; sửa tham số trên buffer; `INSERT / MODIFY / DELETE + ENTER`. Chèn `MOVJ/MOVL` **tự ghi pose hiện tại vào P1xx trống kế tiếp** (như pendant thật). Kiểm lỗi cú pháp tức thì bằng `parser` (tô đỏ dòng lỗi).
+- [x] `JOB → Create new job / Select job`. Job gốc R1…R4 mở dạng **chỉ đọc**, có "Sao chép thành job người dùng".
+- [x] **Job mẫu Bài 1 chuyển sang trạm thật** (Palette A1–C chưa có ở Giai đoạn 2): job mẫu **gắp/thả vật thật** bằng các điểm nhà máy sẵn có (P0xx chỉ đọc — job người dùng được *tham chiếu*, không được sửa), để khi chạy thấy vật di chuyển thật, không chạy không tải. Lưu ở `control/teach/sampleJobs.js` (chuỗi INFORM, không có toạ độ):
+  | Job mẫu | Tương ứng Bài 1 | Robot | Nội dung |
+  |---|---|---|---|
+  | `MAIN-21` + `PICK-P1` + `PLACE-S1` | Yêu cầu 2.1 | R1 | `MAIN` gọi `CALL JOB:PICK-P1` (P001 → P010 → P011 → P012, `DOUT OT#(1) ON`, lùi lên) rồi `CALL JOB:PLACE-S1` (P020 → P022, `OT#(1) OFF`, lùi lên, về P001) |
+  | `MAIN-22A` | Yêu cầu 2.2a | R1 | `WAIT IN#(5)=ON` (công tắc **I4**) → gắp ở `P1` → thả lên nest `S1` → `PULSE OT#(5) T=1.00` (đèn **Q4**) → chờ I4 về OFF → lặp |
+  | `MAIN-22B` | Yêu cầu 2.2b | R1 | như 2.2a, thêm công tắc **I7** (`IN#(8)`): OFF ⇒ thả `S1` + xung **Q4**; ON ⇒ thả **thùng phế `Bin`** (P030–P032) + xung **Q5** (`OT#(6)`). Đếm số vật vào thùng phế bằng `I000` (`INC I000`), khi `I000` = sức chứa thùng phế ⇒ bật đèn **Q7** (`OT#(8)`) và `PAUSE` |
+  | `MAIN-22C` (đếm tầng) | Yêu cầu 2.2b — xếp chồng có đếm | R4 | gắp thành phẩm tại `S4`, dùng `I000` (0…3) và `JUMP *Ok IF I000=k` để chọn ô thùng k0…k3 (P030…P060), `INC I000`; đủ 4 ⇒ `SET I000 0`, xung **Q6** (`OT#(7)`) báo thùng đầy |
+  | `MAIN-R2` | Yêu cầu 2.2a | R2 | `WAIT IN#(5)=ON` → kẹp nắp tại `LP` → đặt lên thân tại `S2` → xung **Q4** |
+- [x] `control/teach/sandbox.js` (Model, dùng lại `DebugSetup`): **cấp vật cho chạy thử** khi PLC `IDLE` — "Cấp thân tại P1" (OK/NG; mặc định NG = trạng thái công tắc I7 để `MAIN-22B` hợp lệ, vì model từ chối thân OK vào thùng phế), "Dọn S1", "Chuẩn bị S2/S4 (+ thùng tại C4)"; tuỳ chọn **Tự cấp vật** (sau khi tool hút/kẹp vật đi, tự cấp vật mới) và **Tự dọn S1** (mâm không index khi chạy thử). Thả vật sai chỗ ⇒ sự kiện `dropFault` hiện trên Pendant như một "bài học", không làm hỏng model.
+- [x] Xuất/nạp toàn bộ dữ liệu dạy (JSON) và từng job (`.JBI`, dùng `jbi.js` Task 14).
+
+**Tiêu chí kiểm thử**
+1. Dạy 10 điểm bằng jog rồi `MODIFY`: điểm lưu = FK tại thời điểm bấm (< 0.001 mm); tải lại trang ⇒ điểm và job còn nguyên.
+2. Điểm ngoài vùng/không IK ⇒ bị từ chối kèm lý do; không thể sửa P001–P099.
+3. INSERT/MODIFY/DELETE đúng vị trí con trỏ (test 50 thao tác ngẫu nhiên so với mô hình mảng tham chiếu).
+4. Xuất JSON → xoá → nạp lại ⇒ giống hệt; `.JBI` khứ hồi đúng.
+5. 5 job mẫu parse không lỗi với bảng điểm của robot tương ứng; quét mã `sampleJobs.js` không có số toạ độ; job mẫu không ghi được vào P001–P099.
+
+## Task 18 — Chạy thử / Play job người dùng + xem trước quỹ đạo
+
+**Mục tiêu:** Bài 1 §4.2 bước **Test** và **Play**, an toàn và trực quan.
+
+**Việc cần làm**
+- [ ] **TEST**: `FWD` / `BWD` (giữ nút: đi tới/lùi về vị trí của lệnh MOV kế tiếp/trước, tốc độ tay; buông là dừng); `INTERLOCK + TEST START` (giữ để chạy cả job, buông là HOLD). Con trỏ dòng bám lệnh đang chạy.
+- [ ] **PLAY**: chọn job, `START` / `HOLD`, chế độ chu kỳ **STEP / 1 CYCLE / AUTO**; I/O `IN#` giả lập bằng công tắc ảo như **Control Panel Hình 14** (I4…I7 ↔ `IN#5…8`, đèn Q4…Q7 ↔ `OT#5…8`; `IN#1…4`/`OT#1…3` vẫn dành cho PLC) để chạy các job mẫu Task 17 trên **vật thật** (cấp vật qua `sandbox.js`).
+- [ ] `scene/ghostRobot.js` + `scene/pathPreview.js`: robot "bóng" bán trong suốt tại điểm P### đang chọn; đường quỹ đạo dự kiến của job (MOVJ = đường cong TCP, MOVL = đoạn thẳng, MOVC = cung) tô xanh/đỏ theo kết quả kiểm vùng/IK **trước khi chạy**.
+- [ ] **Triển khai vào chu trình** (tuỳ chọn, có kiểm chứng): cho phép thay job gốc của một robot bằng job người dùng chỉ khi chạy **headless khô ≥ 20 chu kỳ** (`zoneGuard` 0 vi phạm, bảo toàn vật, `OT#(3)` bắt tay đúng); nút "Khôi phục job gốc".
+- [ ] **Bắt buộc — hồi quy & tài liệu Giai đoạn 2:**
+  - Gắn **toàn bộ trang test mới của Giai đoạn 2** vào `tests/all.html` (chạy tuần tự cùng 10 bộ cũ): `theory.html` (Task 13), `source.html` (Task 14), `inform2.html` (Task 15), `frames.html` + `pendant.html` (Task 16), `teach.html` (Task 17), `play.html` (Task 18). Mỗi task 13–17 khi xong phải tự thêm trang của mình vào `all.html`; Task 18 rà lại đủ danh sách.
+  - Cập nhật **`README.md`**: các tab/cửa sổ mới (Nguyên lý, Mã nguồn, Pendant), quy trình TEACH → PROGRAM → TEST → PLAY từng bước, bảng phím tắt Pendant (`Shift` = Enable, nút 🔒), công tắc ảo I4…I7 / đèn Q4…Q7, 5 job mẫu và cách cấp vật chạy thử, cách xuất/nạp JSON & `.JBI`, giới hạn (P001–P099 chỉ đọc, chỉ dạy khi PLC `IDLE`).
+
+**Tiêu chí kiểm thử**
+1. FWD/BWD dừng trong ≤ 1 bước khi buông; đi đúng thứ tự các điểm MOV.
+2. 5 job mẫu Task 17 chạy headless với công tắc ảo trên **vật thật**: `MAIN-21`/`MAIN-22A` ⇒ thân từ `P1` vào nest `S1` (≤ 0.1 mm) và xung Q4 dài 1.00 s ± 1 bước; `MAIN-22B` với I7 = ON ⇒ thân NG vào thùng phế + xung Q5, `I000` đếm đúng, đầy ⇒ Q7 + `PAUSE`; `MAIN-22C` ⇒ 4 thành phẩm vào đúng 4 ô k0…k3 theo `I000` rồi xung Q6; `MAIN-R2` ⇒ nắp lên thân tại `S2` (≤ 0.5 mm). Bảo toàn vật trong `cellModel`, 0 vi phạm vùng.
+3. Quỹ đạo xem trước trùng quỹ đạo chạy thật (1000 mẫu, sai số < 0.1 mm); đoạn ra ngoài vùng tô đỏ và chặn PLAY.
+4. Job người dùng lỗi không bao giờ được triển khai vào chu trình; khôi phục job gốc ⇒ `tests/plc.html`, `soak.html` vẫn xanh.
+5. `tests/all.html` chạy đủ 10 bộ cũ + 7 trang mới, `failed = 0`; `README.md` có đủ các mục nêu trên (kiểm tay, ghi vào "Ghi chú quyết định").
+
+### Ý tưởng mở rộng (chưa lập task — làm sau khi xong 13–18)
+- **Bài 1 — Palette thực hành** A1/A2/A3/B/C trong vùng R2 (cần cập nhật CLAUDE.md §4 trước): làm lại Yêu cầu 1.2 / 2.1 / 2.2.
+- **Bài 2–3 — Xem "code" PLC MP3300**: hiển thị máy trạng thái `plc.js` dưới dạng **ladder** (rung sáng theo I/O thật) và chương trình motion mâm xoay kiểu `MOV[A1]…`, `ZRN`, `IOW`.
+- **Bài 4 — Bảng điều khiển PC** giống giao diện Qt: Connect / Servo On / đọc vị trí / di chuyển Descartes qua `udpMock` (khung `YERC` hiển thị hex).
+- **Bài 5 — Thị giác**: ảnh mô phỏng từ camera P1, tìm tâm + góc θ của vật, R1 gắp có xoay về đúng tư thế.
+
+---
+
 ## Ghi chú quyết định (cập nhật trong quá trình làm)
 
 - *(Ghi lại mọi chỗ lệch kế hoạch, điều chỉnh số liệu và lý do; nếu đổi số liệu bố cục thì cập nhật CLAUDE.md §4 trước.)*
@@ -382,3 +544,67 @@ Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 
   - PLC ↔ robot dùng **I/O cứng** (`DO_1x → IN#`, `OT#(3) → DI_12`); UDP 10040 chỉ dùng để **giám sát** trạng thái/vị trí (mock trong trình duyệt).
   - IK 6-DOF giải tích với mô hình rút gọn (a1 = 0, cổ tay cầu) và tool luôn hướng xuống; cấu hình khuỷu cố định.
   - Nắp được cấp từ hộp cấp liệu tự refill (vô hạn) để chu trình không dừng vì hết nắp.
+- **Giai đoạn 2 (đề xuất, chưa làm) — tham chiếu `All_TN-Robot.pdf` (5 bài TN Kỹ thuật Robot, ĐHBK TPHCM):**
+  - **Điểm dạy và "một nguồn toạ độ" (CLAUDE.md §5.1):** teaching tạo ra toạ độ không có trong `config.js`. Cách giải quyết: chia hai lớp — P001–P099 = điểm nhà máy (sinh từ `config.js`, chỉ đọc, chu trình PLC luôn dùng); P100–P199 = điểm người dùng trong `teachStore` (lưu `localStorage`/JSON), mỗi điểm phải qua cùng các kiểm tra của `validateLayout()` (IK, giới hạn khớp, vùng AABB, ≤ 85 % tầm với). Job gốc chỉ được thay bằng job người dùng sau khi chạy headless khô đạt (Task 18).
+  - **Mô hình rút gọn và MotoMINI thật:** tài liệu ghi MotoMINI tầm với 350 mm, giới hạn S/L/U/R/B/T khác mô hình dự án (R2/R3 tầm ngang 500 mm, a1 = 0, tool hướng xuống). Giữ nguyên mô hình (bố cục §4 đã kiểm chứng), tab "Nguyên lý" ghi rõ chỗ khác nhau.
+  - **Pendant là cửa sổ nổi** (~720 px), không nhét vào panel 420 px, vì cần đủ chỗ cho phím trục, màn job và dòng buffer.
+  - **Chỉnh sửa kế hoạch theo góp ý người dùng (trước khi bắt đầu Task 13):** (1) tiêu đề TASK.md đổi thành 18 nhiệm vụ; Task 18 bắt buộc gắn 7 trang test mới vào `tests/all.html` và cập nhật `README.md`. (2) Task 15 thêm `AND/OR`, `SET P### P###` (chỉ ghi P100+), so sánh biến `= <> < >` trong `JUMP/CALL/IF/RET/PAUSE`, mã lỗi `LOOP_LIMIT` với hằng `INFORM.MAX_INSTR_PER_STEP`. (3) Task 16: `Shift` = nấc giữa Enable, nút 🔒 Giữ Enable tự nhả; `frames.js` chiếu XX/XY lên `Z = Z_ORG`, báo `POINTS_COINCIDENT`/`POINTS_COLLINEAR` (ngưỡng `TEACH.FRAME_MIN_MM` = 5 mm). (4) Job mẫu Bài 1 chạy trên trạm thật (P1 → S1/Bin, LP → S2, S4 → 4 ô thùng) với công tắc ảo I4…I7 / đèn Q4…Q7 = `IN#5…8` / `OT#5…8`; cấp vật qua `sandbox.js` (dùng lại `DebugSetup`). Thân OK không được vào thùng phế (quy tắc model giữ nguyên), nên mặc định thân cấp tại P1 có NG = trạng thái I7. (5) `codeView.js` < 120 dòng.
+  - **Task 13 (hoàn tất):**
+    - Test tự động (máy chủ tĩnh Node): `tests/theory.html` 17/17; `tests/all.html` 205 PASS, 0 FAIL, console sạch. Trang chính kiểm ở 1366×768: 4 nút tab không tràn; rê chuột thật vào hàng J2 của R2 ⇒ đúng cánh tay trên sáng; khối FK sống lấy 200 mẫu khi AUTO DEMO (model được test đẩy chạy), 169 tư thế khác nhau, sai số ≤ 0.0005 mm, 0 vi phạm vùng.
+    - **Nghiệm thu tay — do người dùng xác nhận:** kiểm trực tiếp tab "4 · Nguyên lý" khi chạy AUTO DEMO: tô sáng khớp 3D đúng, bố cục gọn, FPS trên 60 (vế "FPS ≥ 55" của tiêu chí 4; khung xem trước của công cụ không đo được).
+    - Tệp thêm ngoài danh sách gốc: `kinematics/dh.js` (bảng DH chuẩn + `dhFK` để đối chiếu số với `kin.fk`, `reachRadii`), `ui/docs/fkExplain.js` (diễn giải FK/IK thay số), `ui/docs/motominiRef.js` (số liệu MotoMINI **thật** chép từ Bảng 1 — chỉ để đối chiếu nên không đưa vào `config.js`), `ui/workspaceMap.js`, `ui/svg.js`. `config.js` thêm `PALETTE.highlight`.
+    - FK thay số dùng dạng đóng đúng cho **mọi** bộ khớp (kể cả J4 ≠ 0). IK chỉ diễn giải khi tool hướng xuống; tư thế khác thì ghi rõ "không áp dụng". Vòng trong của hình không gian làm việc là khoảng cách vai–cổ tay nhỏ nhất theo giới hạn khớp (R2/R3 20 mm, R4 50 mm), không phải ranh giới ngang của TCP.
+    - Tô sáng: đổi vật liệu **từng mesh** sang một vật liệu tô sáng riêng rồi khôi phục (vật liệu `getMat` dùng chung giữa các robot nên không được sửa). J3 của SCARA = trục quill, J4 = đầu hút; J6 của 6-DOF gồm mặt bích + tool.
+    - Nhãn tab 1 rút gọn thành "1 · Tổng quan" để đủ chỗ trong panel 420 px (Task 14 thêm tab thứ 5 cần kiểm lại bề ngang).
+    - Thêm `.claude/launch.json` (chạy `node tools/serve.cjs 8123`) để mở trang trong khung preview.
+  - **Task 14 (hoàn tất):**
+    - **Nghiệm thu tay — do người dùng xác nhận:** kiểm trực tiếp tab "5 · Mã nguồn" khi chạy AUTO DEMO: liên kết chéo ↗ đúng, tải `.JBI` ổn định, FPS trên 60.
+    - Test tự động (máy chủ tĩnh Node): `tests/source.html` 28/28; `tests/all.html` 233 PASS, 0 FAIL; console sạch. `codeView.js` 97 dòng. Trang chính ở 1366×768: 5 nút tab không tràn, `body` không cuộn; bấm chuột thật vào ↗ ở dòng `MOVL` mở đúng `class MoveL`; gõ trong ô tìm kiếm không kích phím tắt.
+    - **Chưa đo:** FPS ≥ 55 trên trang thật (điều kiện hoàn tất chung) ⇒ bảng theo dõi chưa tick `[x]`. Trường hợp `file://` chỉ kiểm bằng test tiêm `protocol` (mở thật bằng `file://` thì ES Module không chạy, màn hình tải của `index.html` đã báo sẵn).
+    - **`.JBI` và tên điểm:** trong tệp job, lệnh di chuyển trỏ vị trí cục bộ `C#####` nên mất tên `P###`. Ngay sau `NOP` ghi các dòng chú thích INFORM `'PMAP C00000=P010` để nạp ngược không mất gì. Tệp không có PMAP ⇒ cấp tên P100 trở đi. Khi xuất luôn bọc thêm đúng một `NOP` đầu và một `END` cuối, khi nạp bỏ đúng một cặp. Mỗi P### khác nhau dùng một C#####.
+    - **Giới hạn:** chỉ hỗ trợ vị trí Descartes `BASE`/`ROBOT`, tool hướng xuống (`PULSE` bị từ chối). Bố cục là mô phỏng, **chưa nạp thử vào bộ YRC1000micro thật**. Giữ nguyên chữ trong chú thích; job R1 có ký tự "Ô1" không phải ASCII. Giao diện chỉ có nút tải; nạp `.JBI` từ giao diện thuộc Task 17 (hàm `importJbi` đã có và đã test).
+    - Danh mục mã nguồn gồm thêm 2 mục ảo: **job INFORM đang nạp** (đánh số 0000, có nút ↗) và **xem trước .JBI**; ngoài danh sách gốc còn `parser.js`, `interpreter.js`, `positions.js`, `jbi.js`, `limits.js`, `robotBase.js`. Tệp mã chỉ được đọc khi tab mở lần đầu.
+    - Thanh tab: giảm chữ xuống 11 px, bề rộng theo nhãn, để đủ 5 tab trong panel 420 px.
+  - **Task 15 (hoàn tất):**
+    - **Nghiệm thu tay — do người dùng xác nhận:** kiểm trực tiếp tab "3 · INFORM" trên trình duyệt với `?debug=1` và AUTO DEMO: bảng biến cập nhật đúng khi đổi giá trị qua Console, bố cục gọn, FPS trên 60.
+    - Test tự động (máy chủ tĩnh Node): `tests/inform2.html` 52/52; `tests/all.html` 285 PASS, 0 FAIL. `tests/soak.html?minutes=120` (seed 42) ra đúng các số đã ghi trước Task 15 (681 chu kỳ, NG 13.9 %, 145 thùng ra, 0 vi phạm vùng) ⇒ 4 job gốc không đổi hành vi. Trang chính ở 1366×768: bảng biến không tràn, `body` không cuộn, console sạch.
+    - **`PULSE` không chặn** (job chạy tiếp ngay, ngõ ra tự tắt sau T giây). Xung vẫn đếm khi job `DONE`/`PAUSED`, đứng khi `hold()`/E-Stop; `DOUT` lên cùng `OT#` huỷ xung; `start()` lại thì tắt mọi xung đang chạy.
+    - **Cờ `$TIMEOUT`:** để job đọc được cờ, điều kiện chấp nhận thêm `$TIMEOUT=ON|OFF` (ngoài `IN#` và biến). Chỉ `WAIT … T=` thay đổi cờ; `start()` xoá cờ.
+    - **`SPEED VJ=`:** `MOVJ` được phép bỏ `VJ=` và khi đó dùng tốc độ của `SPEED` gần nhất (chưa chạy `SPEED` ⇒ `INFORM.DEFAULT_VJ` = 25 %). `MOVJ` có ghi `VJ=` không bị ảnh hưởng. `MOVL`/`MOVC` vẫn bắt buộc `V=`.
+    - **`MOVC`:** theo cách nhóm của pendant: ≥ 3 lệnh liên tiếp (chỉ chú thích / dòng trống được xen giữa). Lệnh đầu đi thẳng tới P0; đoạn P(k−1)→P(k) dùng đường tròn qua P(k−1), P(k), P(k+1); đoạn cuối dùng 3 điểm cuối. Nhóm < 3 lệnh là **lỗi parse** (không âm thầm đi thẳng). 3 điểm trùng / thẳng hàng (< `INFORM.ARC_MIN_GAP` 0.5 mm) hoặc TCP không ở điểm đầu cung ⇒ `MOVE_FAILED`.
+    - **`MOVL … UNTIL`:** điều kiện đúng thì dừng ngay trong bước đó (không có đoạn giảm tốc), job chạy lệnh kế; đúng sẵn từ đầu thì không chuyển động.
+    - **`PL=1…8`:** bỏ qua, ghi vào `parseProgram().warnings` (màn soạn job ở Task 17 sẽ hiển thị).
+    - **Biến:** B 0…255, I −32768…32767, D 32 bit có dấu. Hằng ngoài miền ⇒ lỗi parse; kết quả phép toán ngoài miền ⇒ lỗi chạy `VAR_OVERFLOW` (không quay vòng số). Phép toán và so sánh yêu cầu cùng loại biến; `AND`/`OR` là phép theo bit trên byte. Biến giữ nguyên khi job khởi động lại.
+    - **Mã lỗi:** `LOOP_LIMIT`, `NO_JOB`, `MOVE_FAILED`, `STACK_OVERFLOW`, `VAR_OVERFLOW`, `NO_POSITION`. Lỗi thuần của bộ thông dịch chỉ dừng robot đó và ghi alarm (`plc.logAlarm`), không chốt E-Stop; chu trình PLC đứng chờ `OT#(3)` của robot lỗi. `MOVE_FAILED`/`NO_POSITION` do chuyển động vẫn đặt `yrc.fault` ⇒ PLC chốt E-Stop như trước (trạng thái bộ thông dịch nay là `ERROR` thay vì `HOLD`).
+    - `PAUSE` có trạng thái riêng `PAUSED` (không dùng chung `HOLD`, để E-Stop/RESET không vô tình chạy tiếp). Mới có API `unpause()`; nút trên giao diện thuộc Task 18.
+    - `CALL JOB:` chấp nhận dấu `-` trong tên (job mẫu `PICK-P1`, `PLACE-S1` của Task 17).
+    - Tệp thêm ngoài danh sách gốc: `control/inform/conditions.js` (điều kiện dùng chung), `ui/varPanel.js`. `config.js` thêm `INFORM` và `TEACH.USER_P_RANGE`. `trajectory.js` thêm `MoveC`, `circleThrough`. Liên kết chéo ↗ (Task 14) giữ nguyên `MOVJ`/`MOVL`/`DOUT`.
+  - **Task 16 (hoàn tất):**
+    - **Nghiệm thu tay — do người dùng xác nhận:** kiểm trực tiếp Teach Pendant trên trình duyệt với các cánh tay robot: điều khiển tay mượt, Enable Switch hoạt động đúng, hệ thống đạt **104 FPS** (yêu cầu ≥ 55).
+    - Test tự động (máy chủ tĩnh Node): `tests/frames.html` 14/14, `tests/pendant.html` 53/53, `tests/all.html` 352 PASS, 0 FAIL. `tests/soak.html?minutes=120` (seed 42) ra đúng số cũ (681 chu kỳ, NG 13.9 %, 145 thùng ra, 0 vi phạm vùng). Trang chính 1366×768: Pendant 720 px (cao 487–529 px) nằm gọn trong viewport, không cuộn; bấm chuột thật INCH J1 +0.1°, phím `Z` trả về đúng 0; START bị chặn khi TEACH; phím `P` đóng và gạt về REMOTE; console sạch. **Chưa đối chiếu hình:** máy làm việc thiếu `pdftoppm` nên không mở được `All_TN-Robot.pdf`; thanh trạng thái (Bảng 3) và màn IN/OUT (Hình 10) làm theo mô tả trong TASK.md.
+    - **Liên động khi TEACH/PLAY** (`plc.remote = false`): START, AUTO DEMO, job tay R/T/Y/U, jog Tab 2 và lệnh HSES `0x83/0x86/0x8A/0x8B` đều bị khoá. Mỗi lần khoá chế độ đi qua ranh giới REMOTE thì tắt AUTO DEMO (gạt khoá không bao giờ làm ô tự chạy; lỗi này do test phát hiện). `canStart` thêm điều kiện không tool nào đang giữ vật.
+    - **E-Stop lúc đang TEACH/PLAY:** sau RESET không để PLC `frozen` (không có chu kỳ dở), nếu không sẽ kẹt vì START bị chặn ở TEACH. Hành vi E-Stop ở REMOTE giữ nguyên. `YRC.step` khi servo OFF vẫn cập nhật tool (khí nén: ngón kẹp, giác hút).
+    - **Jog Descartes chỉ chạy khi khớp hiện tại đúng là nghiệm IK** (`TEACH.CONFIG_TOL`): sau jog JOINT làm tool nghiêng hoặc SCARA có J2 > 0, bước IK đầu tiên sẽ làm khớp nhảy / lật khuỷu nên bị từ chối kèm lý do. Thêm nút giữ **"Dựng tool thẳng xuống"** (ngoài danh sách gốc) trong ROBOT để sửa tool nghiêng. Nghiệm gián đoạn (J6 / J4 tới giới hạn) ⇒ dừng, không quay ngược 360°.
+    - **User Frame** dạy ngay trên Pendant: ROBOT → ghi ORG / XX / XY → Tạo khung (TASK chỉ ghi Work Home Pos nhưng thiếu màn này thì không jog USER được). Khung lưu trong RAM, riêng từng robot; Task 17 sẽ lưu lại. Thêm mã `INVALID_POINT` cho điểm thiếu / không phải số.
+    - **TOOL:** Z_T hướng theo tool (xuống) ⇒ Z+ đi xuống, Rz+ ngược Rz của BASE (cùng chiều J6), đúng quy tắc bàn tay phải.
+    - **An toàn thêm:** `blur` nhả cả 🔒; đóng cửa sổ = gạt về REMOTE; đổi hệ toạ độ dừng chuyển động; mất servo thì phải nhấn lại phím trục mới chạy; khi về REMOTE tắt các `OT#` đã bật tay, riêng tool đang giữ vật thì không tự thả; `Shift+1…4` không đặt vật khi `Shift` đang là Enable.
+    - **Tốc độ tay** (`config.js → TEACH.SPEED`): LOW/MED/HIGH/HIGH SPEED = Descartes 20/80/200/250 mm/s · Rz 10/30/60/90 °/s · khớp 5/20/45/90 °/s · J3 SCARA 10/40/100/200 mm/s; mọi chuyển động kẹp TCP ≤ 250 mm/s. INCH đi với tốc độ LOW.
+    - **Phím** (Pendant có focus, TEACH): trục 1…6 −/+ = `Z/A X/S C/D V/F B/G N/H` · Space = HIGH SPEED · `,` `.` = SLOW / FAST. Không dùng `E` (giữ cho E-STOP chung). `P` mở/đóng Pendant.
+    - Màn **JOB** và **VARIABLE** hiện chỉ xem (soạn/sửa thuộc Task 17). **PLAY** mới có trạng thái chế độ + SERVO ON (chạy job thuộc Task 18).
+    - Tệp thêm ngoài danh sách gốc (tách để mỗi tệp ≤ 400 dòng, đã ghi vào CLAUDE.md §2): `control/teach/{enableSwitch,jogController,manualJog,userFrames,pendantDisplay}.js`, `ui/pendant/{keypad,screens,pendantInput,holdButton}.js`.
+  - **Task 17 (đã làm xong mã, chờ nghiệm thu tay):**
+    - Test tự động (máy chủ tĩnh Node): `tests/teach.html` 53/53, `tests/all.html` 416 PASS, 0 FAIL; console sạch. `tests/soak.html?minutes=120` (seed 42) ra đúng số cũ (681 chu kỳ, NG 13.9 %, 145 thùng ra, 0 vi phạm vùng). Trang chính 1366×768: dạy P100 bằng chuột thật; gõ lệnh vào BUFFER bằng bàn phím thật khi servo đang có điện ⇒ robot không nhúc nhích; **tải lại trang ⇒ điểm và job còn nguyên** (adapter `localStorage` thật).
+    - **Chưa đo:** FPS ≥ 55 trên trang thật (khung xem trước chỉ ~2 FPS) ⇒ bảng theo dõi chưa tick `[x]`. Hộp chọn tệp và nút tải tệp trên Pendant chưa bấm thử trên trang thật (phần xuất/nạp được test qua Model).
+    - 5 job mẫu đã chạy headless trên vật thật (test nạp thẳng vào bộ thông dịch; nút FWD/BWD, TEST START, PLAY vẫn thuộc Task 18).
+    - **`P***`:** lệnh MOV lấy từ INFORM LIST mang ô giữ chỗ `P***`. INSERT ghi tư thế hiện tại vào ô P1xx trống kế tiếp; gõ P### tường minh thì chỉ tham chiếu. MODIFY với `P***` giữ nguyên điểm của dòng. MODIFY không ghi lại toạ độ (đổi toạ độ ở Position Variable). INSERT chèn **sau** dòng con trỏ; con trỏ ở END thì chèn trước END. Dòng NOP đầu và END cuối không sửa / xoá được.
+    - Dòng sai cú pháp của riêng nó thì ENTER bị từ chối; lỗi phụ thuộc ngữ cảnh (thiếu ENDIF / nhãn / job được CALL, MOVC < 3, điểm chưa dạy) cho phép chèn và tô đỏ trong danh sách. `parser.js` gắn thêm cờ `structural` cho loại sau. `PL>0` tô vàng.
+    - **Dạy điểm** bị từ chối khi tool nghiêng (P### chỉ lưu x, y, z, rz với tool hướng xuống). "Ô trống kế tiếp" bỏ qua ô đang được job nhắc tới.
+    - **Hai bước + ENTER** áp dụng cho MODIFY / INSERT / DELETE / CLEAR DATA, và thêm cho **Xoá job** (mục thêm ngoài danh sách gốc) cùng **Nạp JSON** (vì thay toàn bộ dữ liệu). Đổi robot / chế độ / con trỏ / màn hình thì phím đang chờ bị huỷ.
+    - **JSON** gồm cả User Frame (điểm theo mm); nạp hỏng một mục là từ chối cả tệp. Dữ liệu lưu trong trình duyệt bị hỏng thì giữ phần còn tốt, sao bản gốc sang khoá `….bak` và ghi alarm. Điểm do `SET P1##` ghi cũng được lưu.
+    - **Nạp `.JBI`** không ghi đè gì: vị trí lệch được cấp ô P1xx mới (sửa tham chiếu trong job), trùng tên job thì thêm hậu tố, tệp của robot khác bị từ chối. Giới hạn: điểm P1xx chỉ làm nguồn của `SET P…` (không có lệnh MOV nào trỏ tới) không nằm trong tệp `.JBI`.
+    - **Job mẫu:** `MAIN-22B` dùng `IF (I000>5)` thay cho `=6` (biến giữ nguyên qua lần chạy lại nên không được bỏ lỡ mốc đầy); job đọc I7 **sau** khi gắp, nên gạt I7 lúc R1 đã giữ vật sẽ thành một "bài học". `MAIN-22C` làm đúng bảng, không chờ I4 ⇒ cần bật "Tự cấp phôi".
+    - **Bảng thử** là tab con trong IN/OUT (Main menu giữ 4 mục). Một bảng công tắc chung nối vào IN#5…8 của cả 4 robot. Tự cấp phôi chỉ chạy sau khi TCP rời điểm gắp ≥ `SANDBOX.CLEAR_DIST` (0.12 m); tự dọn S1 xảy ra khi R1 gắp thân kế (thân vừa đặt vẫn nhìn thấy được). Gạt I7 đổi luôn thân đang chờ ở P1 (chỉ khi ô rảnh).
+    - `cellModel.stats.discarded` đếm thân bị dọn / thả sai; tab Tổng quan: Tổng = sinh − bị dọn. Xử lý `dropFault` chuyển từ `pendantModel.js` sang `sandbox.js`, nay hiện bài học cho cả robot không gắn Pendant.
+    - **Bàn phím:** đang gõ trong ô chữ thì Pendant không nhận phím nào (Shift không phải Enable) và buông ngay phím trục đang giữ.
+    - Tệp thêm ngoài danh sách gốc (đã ghi vào CLAUDE.md §2): `control/teach/{teaching,teachData,pointCheck,pointEditor,jobEditor,jobSyntax,jobFiles,informList}.js`, `ui/pendant/{jobScreen,variableScreen,trialScreen,widgets}.js`, `ui/files.js` (`downloadText` chuyển từ `tabSource.js`). `config.js` thêm `PANEL_IO`, `SANDBOX`, `TEACH.{STORAGE_KEY,VERTICAL_TOL,JBI_SAME_TOL}`.
+  - **Hằng mới sẽ thêm vào `config.js` khi làm task tương ứng:** `INFORM.MAX_INSTR_PER_STEP` (2000), `INFORM.CALL_DEPTH_MAX` (16), `TEACH.FRAME_MIN_MM` (5), `TEACH.MAX_TCP_SPEED_MM_S` (250), `TEACH.ENABLE_LATCH_TIMEOUT_S` (60), `TEACH.USER_P_RANGE` (100…199), `PANEL_IO` (I4…I7 ↔ `IN#5…8`, Q4…Q7 ↔ `OT#5…8`).

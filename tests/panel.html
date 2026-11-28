@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Thu gọn / mở rộng bảng SCADA/HMI (trang thật 1366×768)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #app { position: absolute; left: -9999px; top: 0; width: 1366px; height: 768px; border: 0; }
+  </style>
+</head>
+<body>
+  <h3>Bảng SCADA thu gọn được — nạp trang thật (Three.js + CSS thật) trong khung 1366×768</h3>
+  <pre id="out">Đang chạy…</pre>
+  <iframe id="app" src="../index.html?debug=1" title="Trang chính dùng để kiểm bố cục"></iframe>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+
+    const frame = document.getElementById('app');
+    const BOOT_TIMEOUT_MS = 60000;
+
+    /** Chờ trang chính khởi động xong (window.__cell chỉ có khi ?debug=1). */
+    async function boot() {
+      const t0 = performance.now();
+      while (!(frame.contentWindow && frame.contentWindow.__cell)) {
+        if (performance.now() - t0 > BOOT_TIMEOUT_MS) throw new Error('trang chính không khởi động được');
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return frame.contentWindow;
+    }
+
+    let win = null; let doc = null; let app = null; let el = {};
+    const css = (node, prop) => win.getComputedStyle(node)[prop];
+    const rect = (node) => node.getBoundingClientRect();
+
+    /** Camera + renderer + canvas khớp đúng kích thước vùng 3D (không méo tỉ lệ). */
+    function assertViewport(width, label) {
+      const w = el.viewport.clientWidth; const h = el.viewport.clientHeight;
+      assertEq(w, width, `${label}: bề rộng vùng 3D`);
+      assertNear(app.sm.camera.aspect, w / h, 1e-9, `${label}: camera.aspect`);
+      const size = app.sm.renderer.getSize({ set(x, y) { this.x = x; this.y = y; return this; } });
+      assertEq(size.x, w, `${label}: renderer width`); assertEq(size.y, h, `${label}: renderer height`);
+      const pr = app.sm.renderer.getPixelRatio();
+      assertEq(el.canvas.width, Math.floor(w * pr), `${label}: bộ đệm vẽ (ngang)`);
+      assertEq(el.canvas.height, Math.floor(h * pr), `${label}: bộ đệm vẽ (dọc)`);
+      // getBoundingClientRect lệch < 1 px khi tỉ lệ điểm ảnh lẻ (bố cục làm tròn theo điểm ảnh thiết bị)
+      assertNear(rect(el.canvas).width, w, 0.99, `${label}: canvas CSS`);
+      // ma trận chiếu đã cập nhật theo aspect mới: P[0] · aspect = P[5]
+      const p = app.sm.camera.projectionMatrix.elements;
+      assertNear(p[0] * app.sm.camera.aspect, p[5], 1e-9, `${label}: ma trận chiếu`);
+    }
+    function assertNoPageScroll(label) {
+      assertEq(doc.body.scrollWidth, 1366, `${label}: body ngang`);
+      assertEq(doc.body.scrollHeight, 768, `${label}: body dọc`);
+      assertTrue(el.header.scrollWidth <= el.header.clientWidth, `${label}: header tràn`);
+    }
+
+    section('Khởi động trang thật');
+    test('trang chính khởi động, không có overlay lỗi', async () => {
+      win = await boot(); doc = win.document; app = win.__cell;
+      const $ = (id) => doc.getElementById(id);
+      el = {
+        main: $('app-main'), viewport: $('viewport'), canvas: $('scene-canvas'), panel: $('scada-panel'),
+        edge: $('panel-edge'), chip: $('hd-scada'), pendantChip: $('hd-pendant'), header: $('app-header'),
+      };
+      assertEq($('error-overlay').hidden, true, $('error-overlay').textContent);
+    });
+
+    section('Trạng thái mở');
+    test('mặc định mở: panel 420 px, vùng 3D 946 px; chip SCADA cạnh chip TEACH PENDANT đang sáng', () => {
+      assertEq(rect(el.panel).width, 420);
+      assertViewport(946, 'mở');
+      assertEq(el.pendantChip.nextElementSibling, el.chip);
+      assertEq(el.chip.textContent, 'SCADA');
+      assertEq(el.chip.classList.contains('active'), true);
+      for (const b of [el.chip, el.edge]) assertEq(b.getAttribute('aria-expanded'), 'true');
+      assertNoPageScroll('mở');
+    });
+    test('nút gạt "❯" nằm sát mép trái panel', () => {
+      assertEq(el.edge.textContent, '❯');
+      assertNear(rect(el.edge).right, rect(el.panel).left, 0.99);
+      assertTrue(rect(el.edge).width >= 12 && rect(el.edge).height >= 40, 'đủ lớn để bấm');
+    });
+
+    section('Thu gọn & mở rộng');
+    let nodes = 0; let tabId = '';
+    test('chip SCADA ⇒ ẩn bằng CSS, vùng 3D 1366 px; camera/renderer đổi NGAY (không đợi khung kế)', () => {
+      app.tabs.activate('jog'); tabId = app.tabs.activeId;
+      nodes = el.panel.querySelectorAll('*').length;
+      el.chip.click();                                   // đo ngay trong cùng tác vụ: ResizeObserver chưa kịp chạy
+      assertEq(css(el.panel, 'display'), 'none');
+      assertEq(el.panel.isConnected, true);
+      assertEq(el.panel.querySelectorAll('*').length, nodes, 'không xoá node');
+      assertViewport(1366, 'ẩn');
+      assertEq(el.chip.classList.contains('active'), false);
+      for (const b of [el.chip, el.edge]) assertEq(b.getAttribute('aria-expanded'), 'false');
+      assertNoPageScroll('ẩn');
+    });
+    test('khi đã ẩn: nút gạt thành "❮" ở mép phải màn hình, bấm vào là mở lại; tab đang chọn giữ nguyên', () => {
+      assertEq(el.edge.textContent, '❮');
+      assertNear(rect(el.edge).right, 1366, 0.99);
+      assertTrue(el.edge.title.includes('Mở rộng'), el.edge.title);
+      el.edge.click();
+      assertTrue(css(el.panel, 'display') !== 'none');
+      assertViewport(946, 'mở lại');
+      assertEq(app.tabs.activeId, tabId);
+      assertEq(el.panel.querySelectorAll('*').length, nodes);
+    });
+    test('nút gạt ⇒ thu gọn; chip ⇒ mở lại (hai nút đồng bộ); không giữ focus để Space vẫn là START/STOP', () => {
+      el.edge.focus(); el.edge.click();
+      assertEq(app.panelToggle.collapsed, true); assertEq(el.chip.classList.contains('active'), false);
+      assertTrue(doc.activeElement !== el.edge);
+      el.chip.focus(); el.chip.click();
+      assertEq(app.panelToggle.collapsed, false); assertEq(el.edge.textContent, '❯');
+      assertTrue(doc.activeElement !== el.chip);
+    });
+    test('gạt 40 lần: số node toàn trang không đổi, kích thước luôn đúng', () => {
+      const total = doc.querySelectorAll('*').length;
+      for (let i = 0; i < 40; i++) {
+        (i % 3 ? el.chip : el.edge).click();
+        assertViewport(app.panelToggle.collapsed ? 1366 : 946, `lần ${i}`);
+      }
+      assertEq(app.panelToggle.collapsed, false);
+      assertEq(doc.querySelectorAll('*').length, total);
+    });
+
+    section('Cùng Teach Pendant');
+    test('ẩn bảng khi Pendant mở: Pendant giữ nguyên chế độ, kéo được sang vùng mới', () => {
+      app.panelToggle.setCollapsed(false);
+      app.pendant.open(); app.sim.pendant.setMode('TEACH');
+      el.chip.click();
+      assertEq(app.panelToggle.collapsed, true);
+      assertEq(app.pendant.visible, true); assertEq(app.sim.pendant.mode, 'TEACH');
+      app.pendant.place(9999, 56);
+      const right = rect(app.pendant.root).right;
+      assertTrue(right > 946, `dùng được phần 420 px vừa giải phóng (mép phải ${right})`);
+      assertTrue(right <= 1366.99, `mép phải ${right}`);
+    });
+    test('mở lại bảng: Pendant được kẹp vào vùng 3D hẹp lại (không bị panel cắt)', () => {
+      el.chip.click();
+      const p = rect(app.pendant.root); const v = rect(el.viewport);
+      assertTrue(p.right <= v.right + 0.99 && p.left >= v.left, `pendant ${p.left}…${p.right}, vùng 3D đến ${v.right}`);
+      assertEq(app.sim.pendant.mode, 'TEACH');
+      app.pendant.close();
+      assertEq(app.sim.pendant.mode, 'REMOTE');
+    });
+    test('panelToggle.js chỉ đổi class (không gỡ node, không đụng control/ hay Three)', async () => {
+      const src = await (await fetch('../js/ui/panelToggle.js')).text();
+      assertTrue(!/\.remove\(\)|removeChild|replaceChildren|innerHTML|from 'three'|\.\.\/control\//.test(src));
+    });
+    test('dọn dẹp: gỡ khung trang chính (giải phóng WebGL)', () => {
+      assertEq(doc.getElementById('error-overlay').hidden, true);
+      frame.remove();
+    });
+
+    run();
+  </script>
+</body>
+</html>

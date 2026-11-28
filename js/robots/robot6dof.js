@@ -2,7 +2,7 @@
 // Chuỗi nhóm khớp đúng công thức FK của sixDofKin.js (CLAUDE.md §3.3, pose 0 = cánh tay trên thẳng đứng):
 //   Rz(J1)·Tz(d1)·Ry(J2)·Tz(a2)·Ry(J3)·Tx(d4)·Rx(J4)·Ry(J5)·Rx(J6)·Tx(d6 + tool)
 import * as THREE from 'three';
-import { RobotBase, getMat, makeCylinderZ, makeCylinderAxis, makeBox } from './robotBase.js';
+import { RobotBase, getMat, makeCylinderZ, makeCylinderAxis, makeBox, meshesUnder } from './robotBase.js';
 
 export class Robot6Dof extends RobotBase {
   constructor(id, mount = null) {
@@ -71,6 +71,12 @@ export class Robot6Dof extends RobotBase {
     this.toolMount.position.x = d6;
     this.toolMount.rotation.y = Math.PI / 2;
     this.g6.add(this.toolMount);
+  }
+
+  _jointLinks() {
+    const g = [this.g1, this.g2, this.g3, this.g4, this.g5, this.g6];
+    // Khâu k = mesh dưới nhóm Jk nhưng không thuộc nhóm J(k+1); J6 gồm mặt bích + tool (trừ điểm giữ vật ở TCP).
+    return g.map((group, i) => meshesUnder(group, [g[i + 1] || this.tcpObject]));
   }
 
   _apply(q) {
