@@ -1,14 +1,17 @@
-﻿// Bộ điều khiển robot kiểu YRC1000micro (Model thuần): ghép bộ thông dịch INFORM + quỹ đạo (MOVJ/MOVL) + giới hạn khớp
+// Bộ điều khiển robot kiểu YRC1000micro (Model thuần): ghép bộ thông dịch INFORM + quỹ đạo (MOVJ/MOVL) + giới hạn khớp
 // + I/O robot (IN#/OT#) + đầu công tác. Robot (View) chỉ đọc `q`; PLC chỉ giao tiếp qua IN#/OT# (CLAUDE.md §6.2).
 //   IN#(1) cho phép chạy chu trình · IN#(2) có việc · IN#(3) NG (R1) / bit0 ô thùng (R4) · IN#(4) bit1 ô thùng (R4)
 //   OT#(1) hút/kẹp · OT#(2) vít/laser · OT#(3) DONE (báo xong trạm → PLC)
-import { ROBOTS, WORK_Y, UDP, INFORM, TEACH, zoneOf } from '../config.js';
+import { ROBOTS, WORK_Y, UDP, TEACH, zoneOf } from '../config.js';
 import { MM, DEG, clamp } from '../utils/math.js';
+import { EventBus } from '../utils/eventBus.js';
 import { getKin } from '../kinematics/robotKin.js';
 import { violation } from '../kinematics/limits.js';
-import { MoveJ, MoveL, MoveC } from '../kinematics/trajectory.js';
+import { MoveL } from '../kinematics/trajectory.js';
 import { parseProgram } from './inform/parser.js';
 import { Interpreter, STATUS, ERR } from './inform/interpreter.js';
+import { buildMotion, sampleMotion } from './inform/motion.js';
+import { USER_MOTION } from './userMotion.js';
 import { Variables } from './inform/variables.js';
 import { buildPositions, positionToPose } from './inform/positions.js';
 import { PROGRAMS } from './inform/programs/index.js';
@@ -66,7 +69,11 @@ export class YRC {
     this._c = Math.cos(yaw);
     this._s = Math.sin(yaw);
 
-    this.interp = new Interpreter({ [robotId]: this.parsed }, {
+    this.events = new EventBus();         // 'error' — lỗi của BẤT KỲ bộ thông dịch nào đang gắn với robot này
+    this.mainJob = robotId;               // job chính của chu trình: job gốc, hoặc job người dùng đã triển khai
+    this.run = null;                      // lượt chạy job người dùng (TEST / PLAY): job gốc đứng yên chờ
+    this.runHeld = false;                 // HOLD của lượt chạy (độc lập với hold() của E-Stop)
+    this._host = {
       readIn: (n) => this.in[n],
       setOut: (n, on) => this._setOut(n, on),
       startMove: (node, vj) => this._startMove(node, vj),
@@ -74,13 +81,46 @@ export class YRC {
       stopMove: () => { this._motion = null; },
       copyPosition: (dst, src) => this._copyPosition(dst, src),
       vars: this.vars,
-    });
+    };
+    this.interp = this._makeInterp({ [robotId]: this.parsed });
+  }
+
+  _makeInterp(jobs) {
+    const interp = new Interpreter(jobs, this._host);
+    interp.events.on('error', (e) => this.events.emit('error', e));
+    return interp;
   }
 
   /** Bắt đầu chạy job chính (vòng lặp chờ IN#(1)). */
   start() {
-    this.interp.start(this.id);
+    this.interp.start(this.mainJob);
   }
+
+  /** Dòng lệnh của job mà bộ thông dịch đang đứng trong đó (job gốc, job triển khai hoặc job đang TEST / PLAY). */
+  activeNodes() {
+    const jobs = this.interp.jobs;
+    return (jobs[this.interp.currentJob] || jobs[this.mainJob] || this.parsed).nodes;
+  }
+
+  // ───────────── Job trong chu trình (triển khai / khôi phục) ─────────────
+
+  /**
+   * Thay job chính của chu trình. Chỉ gọi khi ô đang rảnh (teach/deploy.js kiểm). Bỏ trống ⇒ khôi phục job gốc.
+   * @param {Object<string,object>|null} [jobs] job đã parse theo tên (gồm job được CALL)
+   * @param {string} [main]
+   */
+  setProgram(jobs = null, main = this.id) {
+    if (this.run) throw new Error(`${this.id}: đang chạy job người dùng, không thay được job chu trình`);
+    this.interp.stopPulses();
+    if (this.out[3]) this._setOut(3, false);
+    this._motion = null;
+    this.mainJob = jobs ? main : this.id;
+    this.interp = this._makeInterp(jobs || { [this.id]: this.parsed });
+    this.start();
+    if (this.held) this.interp.hold();
+  }
+
+  // Lượt chạy TEST / PLAY (attachRun, holdRun…) và bước FWD / BWD: control/userMotion.js gắn vào lớp này.
 
   get status() {
     return this.fault ? STATUS.ERROR : this.interp.status;
@@ -134,7 +174,7 @@ export class YRC {
     if (!this.servoOn) { this.tool.update(dt); return; }   // mất servo: khớp và job đứng yên, đầu công tác (khí) vẫn chạy
     this._advanceMotion(dt);
     this._advanceJog(dt);
-    this.interp.update(dt);
+    if (!this.runHeld) this.interp.update(dt);
     this.tool.update(dt);
   }
 
@@ -150,7 +190,7 @@ export class YRC {
   }
 
   /** TCP (BF → thế giới) của FK `f` có nằm trong vùng AABB của robot không. */
-  _fkInZone(f) {
+  tcpInZone(f) {
     const w = this._toWorld(f, this._w);
     const z = this._zone;
     return w.x >= z.xMin && w.x <= z.xMax && w.z >= z.zMin && w.z <= z.zMax && w.y >= z.yMin && w.y <= z.yMax;
@@ -176,7 +216,7 @@ export class YRC {
     if (this._motion) return { ok: false, reason: 'robot đang chuyển động' };
     const bad = violation(q, this.lim);
     if (bad !== -1) return { ok: false, reason: `J${bad + 1} vượt giới hạn khớp` };
-    if (!this._fkInZone(this.kin.fk(q, this._fk))) return { ok: false, reason: `TCP đích ra ngoài vùng ${this._zone.id}` };
+    if (!this.tcpInZone(this.kin.fk(q, this._fk))) return { ok: false, reason: `TCP đích ra ngoài vùng ${this._zone.id}` };
     this._jog = { q: q.slice(), frac: clamp(speedFrac, 0.01, 1) };
     this.jogMessage = null;
     return { ok: true };
@@ -196,7 +236,7 @@ export class YRC {
     if (op === 'MOVJ') return this.jogTo(r.q, speed);
     if (this._jog || this._motion) return { ok: false, reason: 'robot đang chuyển động' };
     if (!this.servoOn || this.fault) return { ok: false, reason: this.fault || 'servo đang OFF' };
-    if (!this._fkInZone(this.kin.fk(r.q, this._fk))) return { ok: false, reason: `TCP đích ra ngoài vùng ${this._zone.id}` };
+    if (!this.tcpInZone(this.kin.fk(r.q, this._fk))) return { ok: false, reason: `TCP đích ra ngoài vùng ${this._zone.id}` };
     const f = this.kin.fk(this.q, this._fk);
     const m = new MoveL({ x: f.x, y: f.y, z: f.z, yaw: f.yaw }, pose, speed, (p, o) => this.kin.ik(p, o), this.q);
     this._motion = { kind: 'L', m, t: 0, duration: m.duration };
@@ -217,7 +257,7 @@ export class YRC {
     }
     const c = this._cand;
     for (let i = 0; i < c.length; i++) c[i] = need <= 1 ? j.q[i] : this.q[i] + (j.q[i] - this.q[i]) / need;
-    if (!this._fkInZone(this.kin.fk(c, this._fk))) {
+    if (!this.tcpInZone(this.kin.fk(c, this._fk))) {
       this._jog = null;
       this.jogMessage = `Jog dừng: TCP sắp ra ngoài vùng ${this._zone.id}`;
       return;
@@ -227,57 +267,29 @@ export class YRC {
   }
 
   _fail(msg, code = ERR.MOVE_FAILED) {
-    this.fault = `${this.id}: ${msg}`;
+    // Job người dùng (TEST / PLAY) lỗi chỉ dừng job đó; job của chu trình lỗi thì PLC chốt E-Stop.
+    if (!this.run) this.fault = `${this.id}: ${msg}`;
     this._motion = null;
     this.interp.abort(code, msg);         // dừng hẳn; cần khởi động lại
   }
 
   _startMove(node, vj = node.vj) {
     if (this.fault) return false;
-    const pos = this.positions.get(node.pos);
-    if (!pos) { this._fail(`không có vị trí ${node.pos}`, ERR.NO_POSITION); return false; }
-    const pose = positionToPose(pos);
-    if (node.op === 'MOVJ') {
-      this._ik.q = this.q.slice();        // gợi ý = khớp hiện tại ⇒ nghiệm gần nhất, không quay thừa 360°
-      const r = this.kin.ik(pose, this._ik);
-      if (!r.ok) { this._fail(`IK ${r.error} tại ${node.pos}`); return false; }
-      const m = new MoveJ(this.q, r.q, this.lim, vj);
-      this._motion = { kind: 'J', m, t: 0, duration: m.duration };
-      return true;
-    }
-    if (node.arc) return this._startArc(node, pose);
-    // MOVL, và lệnh MOVC đầu nhóm (đi thẳng tới điểm đầu cung).
-    const m = new MoveL(this.getTcp(), pose, node.v * MM, (p, o) => this.kin.ik(p, o), this.q);
-    this._motion = { kind: 'L', m, t: 0, duration: m.duration };
-    return true;
-  }
-
-  /** Đoạn cung của MOVC: chỉ chạy khi TCP đang ở điểm đầu đoạn (chốt chặn, tránh nhảy khớp sang cung). */
-  _startArc(node, pose) {
-    const ids = [node.from, ...node.arc];
-    const missing = ids.find((id) => !this.positions.has(id));
-    if (missing) { this._fail(`không có vị trí ${missing}`, ERR.NO_POSITION); return false; }
-    const [from, ...arc] = ids.map((id) => positionToPose(this.positions.get(id)));
-    const f = this.kin.fk(this.q, this._fk);
-    if (Math.hypot(f.x - from.x, f.y - from.y, f.z - from.z) > INFORM.ARC_START_TOL) {
-      this._fail(`MOVC ${node.pos}: TCP không ở điểm đầu cung ${node.from}`);
-      return false;
-    }
-    from.yaw = f.yaw;
-    const m = new MoveC(from, pose, arc, node.v * MM, (p, o) => this.kin.ik(p, o), this.q, INFORM.ARC_MIN_GAP);
-    if (!m.valid) { this._fail(`MOVC: ${node.arc.join(', ')} trùng hoặc thẳng hàng, không dựng được cung`); return false; }
-    this._motion = { kind: 'L', m, t: 0, duration: m.duration };
+    const r = buildMotion(node, {
+      kin: this.kin, lim: this.lim, positions: this.positions, q: this.q, vj, v_ms: node.v * MM,
+    });
+    if (!r.ok) { this._fail(r.error, r.code); return false; }
+    this._motion = { kind: r.kind, m: r.m, t: 0, duration: r.duration, guard: this.run ? this.run.guard : null };
     return true;
   }
 
   _advanceMotion(dt) {
     const c = this._motion;
     if (!c) return;
+    if (c.guard) { this._advanceChecked(dt, c); return; }       // TEST / PLAY / FWD: userMotion.js
     c.t += dt;
     const done = c.t >= c.duration;
-    const t = done ? c.duration : c.t;
-    if (c.kind === 'J') c.m.sample(t, this.q);
-    else if (!c.m.sampleQ(t, this.q)) { this._fail(`IK ${c.m.lastError} giữa đường MOVL`); return; }
+    if (!sampleMotion(c, done ? c.duration : c.t, this.q)) { this._fail(`IK ${c.m.lastError} giữa đường MOVL`); return; }
     if (violation(this.q, this.lim) !== -1) { this._fail('khớp vượt giới hạn'); return; }
     if (done) this._motion = null;
   }
@@ -308,3 +320,5 @@ export class YRC {
   }
 
 }
+
+Object.assign(YRC.prototype, USER_MOTION);

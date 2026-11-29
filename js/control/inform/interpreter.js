@@ -19,9 +19,12 @@ export const ERR = Object.freeze({
   STACK_OVERFLOW: 'STACK_OVERFLOW',   // CALL lồng quá INFORM.CALL_DEPTH_MAX tầng
   VAR_OVERFLOW: 'VAR_OVERFLOW',       // kết quả phép toán ngoài miền của loại biến
   NO_POSITION: 'NO_POSITION',         // P### chưa có toạ độ
+  ZONE_BLOCKED: 'ZONE_BLOCKED',       // job người dùng (TEST / PLAY) bị chặn trước khi TCP ra khỏi vùng của robot
 });
 
 const TIME_EPS = 1e-9;   // s — bù sai số cộng dồn dấu phẩy động khi đếm PULSE / WAIT … T=
+/** Dòng không "làm gì" — chu kỳ STEP đi qua chúng mà không tính là một bước. */
+const PASSIVE_OPS = new Set(['NOP', 'COMMENT', 'LABEL', 'ENDIF', 'ELSE', 'ELSEIF', 'END']);
 
 export class Interpreter {
   /**
@@ -53,6 +56,9 @@ export class Interpreter {
     this._statusBeforeHold = STATUS.IDLE;
     this._pulse = new Array(IO_INDEX_MAX + 1).fill(0);   // s còn lại của PULSE trên từng OT#
     this._pulsing = 0;
+    this.singleStep = false;            // chu kỳ STEP: mỗi lần stepOnce() chỉ chạy một lệnh
+    this.stepBreak = false;             // PAUSED vì hết lượt STEP (khác PAUSED do lệnh PAUSE)
+    this._budget = 0;
   }
 
   /** Độ sâu CALL hiện tại. */
@@ -60,9 +66,13 @@ export class Interpreter {
     return this._stack.length;
   }
 
-  /** Bắt đầu chạy job từ dòng đầu. Biến B/I/D được giữ nguyên. */
-  start(jobName) {
-    this._stopPulses();
+  /**
+   * Bắt đầu chạy job từ dòng đầu. Biến B/I/D được giữ nguyên.
+   * @param {{keepPulses?:boolean}} [o] keepPulses: chu kỳ AUTO lặp lại mà không cắt ngang xung đang đếm
+   */
+  start(jobName, { keepPulses = false } = {}) {
+    if (!keepPulses) this.stopPulses();
+    this.stepBreak = false;
     this.currentJob = jobName;
     this._pc = 0;
     this._stack.length = 0;
@@ -97,7 +107,14 @@ export class Interpreter {
   unpause() {
     if (this.status !== STATUS.PAUSED) return false;
     this.status = STATUS.RUNNING;
+    this.stepBreak = false;
     return true;
+  }
+
+  /** Chu kỳ STEP: cho phép chạy thêm đúng một lệnh (chạy tiếp nếu đang dừng giữa hai bước). */
+  stepOnce() {
+    this._budget = 1;
+    if (this.stepBreak) this.unpause();
   }
 
   /** Bộ điều khiển dừng job vì lỗi nằm ngoài bộ thông dịch (VD IK hỏng giữa đường). */
@@ -146,7 +163,8 @@ export class Interpreter {
     }
   }
 
-  _stopPulses() {
+  /** Tắt ngay mọi xung đang đếm. */
+  stopPulses() {
     for (let n = 1; n < this._pulse.length; n++) {
       if (this._pulse[n] === 0) continue;
       this._cancelPulse(n);
@@ -203,6 +221,14 @@ export class Interpreter {
       const node = job.nodes[this._pc];
       if (node) {
         this.currentLine = node.line;
+        if (this.singleStep && !PASSIVE_OPS.has(node.op)) {
+          if (this._budget === 0) {          // hết lượt: dừng TRƯỚC lệnh kế, con trỏ đứng ở lệnh sắp chạy
+            this.status = STATUS.PAUSED;
+            this.stepBreak = true;
+            return;
+          }
+          this._budget--;
+        }
         if (this.events.count('exec')) this.events.emit('exec', { line: node.line, node, job: this.currentJob });
         if (this._exec(node, job)) return;
       } else if (!this._return()) {        // hết chương trình = END

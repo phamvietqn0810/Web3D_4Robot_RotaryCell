@@ -4,7 +4,8 @@ import { MODE } from '../../control/teach/pendantModel.js';
 import { ENABLE } from '../../control/teach/enableSwitch.js';
 import { el, setText, setOn, setAttr } from '../dom.js';
 import { bindHold } from './holdButton.js';
-import { AXIS_KEY_HINTS } from './pendantInput.js';
+import { PlayPanel } from './playPanel.js';
+import { AXIS_KEY_HINTS, RUN_KEY_HINTS } from './pendantInput.js';
 
 const POSITIONS = [[ENABLE.RELEASED, '1 Thả'], [ENABLE.LIGHT, '2 Giữ nhẹ'], [ENABLE.SQUEEZED, '3 Bóp mạnh']];
 
@@ -25,9 +26,13 @@ export class Keypad {
     this.model = model;
     this.refresh = refresh;
     this._stops = [];
+    this._manual = [];                // phần chỉ dùng cho vận hành tay: ẩn khi ở PLAY (nhường chỗ cho bảng PLAY)
     this._buildSwitches(root);
     this._buildSpeed(root);
     this._buildAxes(root);
+    this._buildTest(root);
+    this.play = new PlayPanel(root, model, refresh);
+    this.previewNote = el('div', 'pd-previewnote', '', root);
   }
 
   _act(fn) {
@@ -63,7 +68,30 @@ export class Keypad {
 
     const pos = el('div', 'pd-positions', '', root);
     this.positions = POSITIONS.map(([id, label]) => ({ id, el: el('span', 'pd-position', label, pos) }));
-    el('div', 'pd-hint dim', 'Shift = giữ nhẹ · Shift+Ctrl hoặc bấm đúp Shift = bóp mạnh', root);
+    const hint = el('div', 'pd-hint dim', 'Shift = giữ nhẹ · Shift+Ctrl hoặc bấm đúp Shift = bóp mạnh', root);
+    this._manual.push(en, pos, hint);
+  }
+
+  /** FWD / BWD (giữ), INTERLOCK + TEST START (giữ). */
+  _buildTest(root) {
+    const m = this.model;
+    const row = el('div', 'pd-row pd-testrow', '', root);
+    const make = (cls, text, key, tip) => {
+      const b = button(`pd-key ${cls}`, '', row, tip);
+      el('span', '', text, b);
+      el('span', 'pd-kbd', RUN_KEY_HINTS[key], b);
+      return b;
+    };
+    this.bwdBtn = make('pd-bwd', '◀BWD', 'bwd', 'Giữ để đi lùi về lệnh MOV trước (tốc độ tay)');
+    this._hold(this.bwdBtn, () => m.runner.steps.press(-1), () => m.runner.steps.release());
+    this.fwdBtn = make('pd-stepfwd', 'FWD▶', 'fwd', 'Giữ để đi tới lệnh MOV kế tiếp (tốc độ tay)');
+    this._hold(this.fwdBtn, () => m.runner.steps.press(1), () => m.runner.steps.release());
+    this.interlockBtn = make('pd-interlock', 'INTERLOCK', 'interlock',
+      'Bấm để bật INTERLOCK (hoặc giữ phím I) rồi giữ TEST START');
+    this.interlockBtn.addEventListener('click', () => this._act(() => m.runner.toggleInterlock()));
+    this.testBtn = make('pd-teststart', 'TEST', 'test', 'TEST START: giữ để chạy cả job (TCP ≤ 250 mm/s); buông = HOLD');
+    this._hold(this.testBtn, () => m.runner.testPress(), () => m.runner.testRelease());
+    this._manual.push(row);
   }
 
   _buildSpeed(root) {
@@ -77,6 +105,7 @@ export class Keypad {
     this.slowBtn.addEventListener('click', () => this._act(() => m.changeSpeed(-1)));
     this.highBtn = button('pd-key pd-high', 'HIGH SPEED', row, 'Giữ để chạy nhanh (phím Space); TCP vẫn bị kẹp ở TEACH');
     this._hold(this.highBtn, () => m.setHighSpeed(true), () => m.setHighSpeed(false));
+    this._manual.push(row);
   }
 
   _buildAxes(root) {
@@ -99,6 +128,7 @@ export class Keypad {
       return { row, name, minus, plus };
     });
     this.lockNote = el('div', 'pd-locknote', '', root);
+    this._manual.push(grid, this.lockNote);
   }
 
   /** Buông mọi nút đang giữ (mất focus cửa sổ, đóng Pendant). */
@@ -140,5 +170,24 @@ export class Keypad {
     let note = [...reasons].map(([why, labels]) => `🔒 ${labels.join(', ')}: ${why}`).join('\n');
     if (m.coord === 'TOOL') note += '\nTOOL: Z_T theo hướng tool (xuống) ⇒ Z+ đi xuống, Rz+ ngược Rz của BASE.';
     setText(this.lockNote, note);
+    this._updateRun();
+  }
+
+  _updateRun() {
+    const m = this.model;
+    const play = m.mode === MODE.PLAY;
+    for (const node of this._manual) node.hidden = play;
+    this.play.box.hidden = !play;
+    if (play) this.play.update();
+    const teach = m.mode === MODE.TEACH;
+    for (const b of [this.bwdBtn, this.fwdBtn, this.interlockBtn, this.testBtn]) setOn(b, 'locked', !teach);
+    setOn(this.interlockBtn, 'armed', m.runner.interlock);
+    setAttr(this.interlockBtn, 'aria-pressed', String(m.runner.interlock));
+    setOn(this.testBtn, 'running', m.runner.testHeld);
+    const preview = m.preview;
+    const text = preview && preview.enabled ? preview.note : '';
+    setText(this.previewNote, text);
+    setAttr(this.previewNote, 'title', text);
+    setAttr(this.previewNote, 'data-kind', preview ? preview.noteKind : '');
   }
 }

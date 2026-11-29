@@ -1,14 +1,12 @@
 // Bộ lập trình cầm tay (Teach Pendant) của YRC1000micro — Model thuần (không DOM/Three), gắn MỘT robot mỗi lần.
-//   REMOTE: PLC điều khiển như bình thường.  TEACH: vận hành tay.  PLAY: chạy job người dùng (Task 18).
+//   REMOTE: PLC điều khiển như bình thường.  TEACH: vận hành tay + TEST (jobRunner.js).  PLAY: chạy job người dùng.
 //   Chỉ vào TEACH / PLAY khi PLC IDLE; khi đó plc.remote = false ⇒ START, AUTO DEMO, jog Tab 2, lệnh HSES bị khoá.
 //   TEACH: servo có điện ⇔ SERVO ON READY  ∧  Enable Switch ở nấc giữa  ∧  không E-Stop.
 // update(dt) phải chạy SAU vòng quét PLC và TRƯỚC yrc.step (đích jog đạt ngay trong bước).
 import { ROBOT_IDS, TEACH } from '../../config.js';
-import { DEG } from '../../utils/math.js';
-import { FRAME_WARNING } from '../../kinematics/frames.js';
 import { PLC_STATE } from '../plc.js';
 import { EnableSwitch, ENABLE } from './enableSwitch.js';
-import { UserFrames } from './userFrames.js';
+import { UserFrames, FRAME_ACTIONS } from './userFrames.js';
 import { JogController } from './jogController.js';
 import { axisKeysFor, currentPosition } from './pendantDisplay.js';
 
@@ -48,6 +46,7 @@ export class PendantModel {
     this._estopSeen = false;
     this.teaching = null;                                // dạy điểm & soạn job — teaching.js tự gắn vào
     this.sandbox = null;                                 // cấp vật chạy thử, công tắc ảo — sim.js gắn vào
+    this.runner = null;                                  // TEST / PLAY / FWD·BWD — jobRunner.js tự gắn vào
   }
 
   get yrc() {
@@ -65,7 +64,7 @@ export class PendantModel {
   }
 
   get moving() {
-    return this.jog.active;
+    return this.jog.active || !!this.runner?.busy;
   }
 
   get runState() {
@@ -96,6 +95,7 @@ export class PendantModel {
     }
     const leavingRemote = this.mode === MODE.REMOTE;
     this._dropAll();
+    this.runner?.reset();
     if ((leavingRemote || mode === MODE.REMOTE) && this.onKeySwitch) this.onKeySwitch();
     if (leavingRemote) {
       this._take();
@@ -127,6 +127,7 @@ export class PendantModel {
     const teaching = this.mode !== MODE.REMOTE;
     if (teaching) {
       this._dropAll();
+      this.runner?.reset();
       this._giveBack();
     }
     this.robotId = id;
@@ -234,6 +235,7 @@ export class PendantModel {
   releaseAll() {
     this.enable.releaseAll();
     this.highSpeed = false;
+    this.runner?.releaseInterlock();
     this.releaseMotion();
     this._syncServo();
   }
@@ -300,7 +302,13 @@ export class PendantModel {
   /** Dừng mọi chuyển động tay (không đụng tới jog của Tab 2 khi đang REMOTE). */
   releaseMotion() {
     this.jog.clear();
+    this.runner?.releaseManual();                       // FWD / BWD và TEST cũng là chuyển động tay
     if (this.mode !== MODE.REMOTE) this.yrc.cancelJog();
+  }
+
+  /** Robot có OT# do Pendant / job người dùng bật ⇒ tắt khi gạt về REMOTE. */
+  markOutputs(robotId) {
+    this._manualOut.add(robotId);
   }
 
   // ───────────── Bước mô phỏng ─────────────
@@ -311,6 +319,7 @@ export class PendantModel {
     if (this.enable.tick(dt, this.moving)) this.say('warn', `🔒 Giữ Enable tự nhả sau ${TEACH.ENABLE_LATCH_TIMEOUT_S} s không thao tác`);
     this._syncServo();
     if (this.mode === MODE.TEACH && this.servoPower) this.jog.step(dt);
+    this.runner?.update();
   }
 
   _watchEstop() {
@@ -348,43 +357,11 @@ export class PendantModel {
     this._manualOut.clear();
   }
 
-  // ───────────── User Frame & vị trí hiện tại ─────────────
-
-  /** Ghi TCP hiện tại làm điểm ORG / XX / XY. */
-  recordFramePoint(name) {
-    if (this.mode !== MODE.TEACH) return this.refuse('Chỉ dạy điểm ở TEACH');
-    this.frames.setPoint(this.robotId, name, this.yrc.getTcp());
-    this.enable.touch();
-    this.say('info', `Đã ghi ${name}`);
-    return ok();
-  }
-
-  /** Tính User Frame từ 3 điểm. Lỗi ⇒ giữ nguyên khung cũ. @returns {{ok:boolean, error?:string, warnings?:string[]}} */
-  buildFrame() {
-    if (this.mode !== MODE.TEACH) return this.refuse('Chỉ tạo User Frame ở TEACH');
-    const missing = this.frames.missing(this.robotId);
-    if (missing.length) return this.refuse(`Thiếu điểm ${missing.join(', ')}`);
-    this.releaseMotion();
-    const r = this.frames.build(this.robotId);
-    if (!r.ok) {
-      this.say('error', `User Frame lỗi ${r.error}`, r.error);
-      return { ok: false, error: r.error, reason: r.error };
-    }
-    if (r.warnings.includes(FRAME_WARNING.XY_NEGATIVE_SIDE)) {
-      this.say('warn', 'XY nằm phía Y âm — khung vẫn giữ tay phải (Y_U = Z × X)', FRAME_WARNING.XY_NEGATIVE_SIDE);
-    } else this.say('info', `✔ Đã tạo User Frame (θ = ${(r.frame.theta / DEG).toFixed(2)}°)`);
-    return { ok: true, warnings: r.warnings };
-  }
-
-  clearFrame() {
-    if (this.mode !== MODE.TEACH) return this.refuse('Chỉ xoá User Frame ở TEACH');
-    this.releaseMotion();
-    this.frames.clear(this.robotId);
-    this.say('info', 'Đã xoá User Frame');
-    return ok();
-  }
+  // User Frame (ghi ORG / XX / XY, tạo / xoá khung): FRAME_ACTIONS trong userFrames.js.
 
   currentPosition() {
     return currentPosition(this.yrc, this.frames.get(this.robotId));
   }
 }
+
+Object.assign(PendantModel.prototype, FRAME_ACTIONS);

@@ -79,22 +79,27 @@ export class TabInform {
     this._unsubscribe();
     this.id = id;
     this.robotBtns.forEach((b, i) => setOn(b, 'active', ROBOT_IDS[i] === id));
-    const y = this.yrc;
-    this.opByLine = new Map(y.parsed.nodes.map((n) => [n.line, n]));
-    this.code.replaceChildren();
-    this.lines = y.programLines.map((raw, i) => {
-      const row = el('div', 'code-line', '', this.code);
-      el('span', 'ln', pad4(i), row);
-      const node = this.opByLine.get(i);
-      const tx = el('span', `tx op-${node ? node.op.toLowerCase() : 'nop'}`, raw, row);
-      tx.title = raw;
-      return row;
-    });
+    this._buildCode();
     this._buildPositions();
     this._log = [];
     this._logVer++;
-    this._curLine = -2;
     if (this.visible) this._subscribe();
+  }
+
+  /** Dựng mã nguồn của job bộ thông dịch đang đứng trong đó (job chu trình, job được CALL, job TEST / PLAY). */
+  _buildCode() {
+    const nodes = this.yrc.activeNodes();
+    this._nodes = nodes;
+    this.opByLine = new Map(nodes.map((n) => [n.line, n]));
+    this.code.replaceChildren();
+    this.lines = nodes.map((node, i) => {
+      const row = el('div', 'code-line', '', this.code);
+      el('span', 'ln', pad4(i), row);
+      const tx = el('span', `tx op-${node.op.toLowerCase()}`, node.raw, row);
+      tx.title = node.raw;
+      return row;
+    });
+    this._curLine = -2;
   }
 
   /** Dựng bảng P### (khi đổi robot, hoặc khi SET P### P### thêm / đổi điểm người dùng). */
@@ -121,7 +126,8 @@ export class TabInform {
       if (this._log.length > LOG_ROWS) this._log.shift();
       this._logVer++;
     };
-    this._off = this.yrc.interp.events.on('exec', handler);
+    this._interp = this.yrc.interp;
+    this._off = this._interp.events.on('exec', handler);
   }
 
   _unsubscribe() {
@@ -141,6 +147,11 @@ export class TabInform {
 
   update() {
     const y = this.yrc;
+    if (this.visible && this._interp !== y.interp) {       // TEST / PLAY / triển khai đổi bộ thông dịch
+      this._unsubscribe();
+      this._subscribe();
+    }
+    if (this._nodes !== y.activeNodes()) this._buildCode();
     const cur = y.currentLine;
     setText(this.jobText, `JOB:${y.interp.currentJob || '—'}`);
     setText(this.statusChip, y.status);

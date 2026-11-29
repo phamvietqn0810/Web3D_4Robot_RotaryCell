@@ -1,7 +1,7 @@
 // Điểm khởi động: nối các lớp lại với nhau + vòng lặp. KHÔNG chứa logic nghiệp vụ.
 //   Model (control/Sim: PLC + 4 YRC + cellModel + mâm + băng tải + UDP mock)  ──đọc──►  View (scene/, robots/)  +  UI (ui/)
 import * as THREE from 'three';
-import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS, TEACH } from './config.js';
+import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS, TEACH, DEPLOY } from './config.js';
 import { FixedStepper } from './utils/fixedStepper.js';
 import { FpsMeter } from './utils/fpsMeter.js';
 import { SceneManager } from './scene/sceneManager.js';
@@ -15,7 +15,9 @@ import { OutfeedConveyorView } from './scene/outfeedConveyor.js';
 import { Fixtures } from './scene/fixtures.js';
 import { ProductViews } from './scene/products.js';
 import { Sim } from './control/sim.js';
-import { RobotCell } from './robots/robotCell.js';
+import { RobotCell, buildRobotView } from './robots/robotCell.js';
+import { GhostRobots } from './scene/ghostRobot.js';
+import { PathPreviewView } from './scene/pathPreview.js';
 import { DebugPanel } from './ui/debugPanel.js';
 import { ControlBar } from './ui/controlBar.js';
 import { CameraBar } from './ui/cameraBar.js';
@@ -81,6 +83,9 @@ function boot() {
   const products = new ProductViews(sim.model, sm.scene, { bin: fixtures.bin, table, anchors });
   const robotCell = new RobotCell({ floorDeck, yrcs: sim.yrcs, anchors });
   robotCell.setMarkersVisible(DEBUG);
+  const ghosts = new GhostRobots({ scene: sm.scene, createRobot: buildRobotView });
+  const pathView = new PathPreviewView();
+  sm.add(pathView.group);
 
   const rig = new CameraRig(sm.camera, sm.controls);
   rig.bindHotkeys();
@@ -165,6 +170,7 @@ function boot() {
     hud.update({ fps: fpsMeter.fps, speed: stepper.speed, tableText: tableText(), camLabel: camLabel(), sim });
     controlBar.update();
     tabs.update({ fps: fpsMeter.fps });
+    sim.preview.refresh(pendant.previewFocus());
     pendant.update();
     pendantBtn.classList.toggle('active', pendant.visible);
     const info = sm.renderer.info;
@@ -199,9 +205,12 @@ function boot() {
       last = now;
       fpsMeter.tick(dt);
       stepper.advance(dt, simStep);
+      sim.deploy.pump(DEPLOY.STEPS_PER_FRAME);           // ô chạy khô (nếu đang có) tiến thêm một đoạn mỗi khung
       table.sync();
       robotCell.sync(dt);
       robotCell.applyHighlight(highlight);
+      ghosts.sync(sim.preview);
+      pathView.sync(sim.preview);
       products.sync();
       infeedView.update(sim.infeed);
       outfeedView.update(sim.outfeed);
@@ -231,7 +240,7 @@ function boot() {
   if (DEBUG) {
     window.__cell = {
       sim, sm, floorDeck, table, zones, rig, stepper, simStep, fixtures, products, infeedView, outfeedView, robotCell,
-      controlBar, cameraBar, tabs, hud, highlight, pendant, panelToggle,
+      controlBar, cameraBar, tabs, hud, highlight, pendant, panelToggle, ghosts, pathView,
     };
   }
 }

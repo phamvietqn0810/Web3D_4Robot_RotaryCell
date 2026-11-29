@@ -163,7 +163,7 @@ export class TabSource {
 
   /** Nội dung của một mục trong danh mục: {ok, text, error}. */
   async _read(entry) {
-    if (entry.key === 'job') return { ok: true, text: this.yrc.programLines.join('\n') };
+    if (entry.key === 'job') return { ok: true, text: this.yrc.activeNodes().map((n) => n.raw).join('\n') };
     if (entry.key === 'jbi') return { ok: true, text: buildJbiFile(this.yrc).text };
     if (this.cache.has(entry.path)) return { ok: true, text: this.cache.get(entry.path) };
     const res = await this.loader(entry.path);

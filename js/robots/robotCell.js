@@ -10,6 +10,14 @@ import { SuctionPad } from './tools/suctionPad.js';
 
 const TOOL_OF = { R1: VacuumHead, R2: Gripper2F, R3: ScrewLaserHead, R4: SuctionPad };
 
+/** Dựng mesh một robot đã lắp đúng đầu công tác (chưa nối với Model) — dùng cho robot thật và robot "bóng". */
+export function buildRobotView(id, mount = null) {
+  const robot = ROBOTS[id].dof === 4 ? new Scara4(id, mount) : new Robot6Dof(id, mount);
+  const tool = new TOOL_OF[id]();
+  robot.mountTool(tool);
+  return { robot, tool };
+}
+
 export class RobotCell {
   /**
    * @param {{floorDeck?:object, yrcs:Object<string,import('../control/yrc.js').YRC>, scene?:object,
@@ -24,11 +32,9 @@ export class RobotCell {
     this.tools = {};
     for (const id of ROBOT_IDS) {
       const mount = floorDeck ? floorDeck.mounts[id] : null;
-      const robot = ROBOTS[id].dof === 4 ? new Scara4(id, mount) : new Robot6Dof(id, mount);
+      const { robot, tool } = buildRobotView(id, mount);
       if (!mount && scene) scene.add(robot.base);
       if (floorDeck) floorDeck.setMarkerVisible(id, false);   // robot thật thay dấu đánh dấu đế
-      const tool = new TOOL_OF[id]();
-      robot.mountTool(tool);
       tool.bind(yrcs[id].tool);
       this.robots[id] = robot;
       this.tools[id] = tool;

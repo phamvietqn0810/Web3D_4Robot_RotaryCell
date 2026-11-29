@@ -105,6 +105,28 @@ export const SANDBOX = deepFreeze({
   LESSON_MAX: 3,              // số "bài học" thả sai chỗ gần nhất còn hiển thị
 });
 
+/** Xem trước quỹ đạo dự kiến của job (đi theo mọi nhánh, lấy mẫu từng đoạn MOV). */
+export const PREVIEW = deepFreeze({
+  SPACING: 0.002,             // m — khoảng cách mong muốn giữa hai mẫu trên một đoạn (cung R3 ~31 mm vẫn lệch < 0.1 mm)
+  MIN_SAMPLES: 8,
+  MAX_SAMPLES: 400,
+  MAX_STATES: 4000,           // trần số trạng thái chương trình được duyệt (vượt ⇒ coi như chưa kiểm hết, chặn PLAY)
+  MAX_SEGMENTS: 300,
+  COLOR_OK: '#3ddc84',
+  COLOR_BAD: '#ff4d4f',
+  GHOST_COLOR: '#00c2d1',
+  GHOST_OPACITY: 0.28,
+});
+
+/** Chạy khô trước khi thay job gốc trong chu trình bằng job người dùng. */
+export const DEPLOY = deepFreeze({
+  MIN_CYCLES: 20,             // số chu kỳ PLC tối thiểu phải đạt
+  MAX_CYCLES: 80,             // chạy thêm tới mức này nếu chưa gặp đủ tình huống (R1: có NG; R4: đủ 4 ô)
+  MIN_WORK: 5,                // R2 / R3: số lần làm việc tối thiểu
+  STALL_S: 60,                // s mô phỏng không xong nổi một chu kỳ ⇒ coi là kẹt
+  STEPS_PER_FRAME: 300,       // bước mô phỏng của ô chạy khô trong mỗi khung hình
+});
+
 export const NG_RATE = 0.15;
 
 // ───────────────────────── 4.2 Mâm xoay & 4 trạm ─────────────────────────

@@ -1,0 +1,1082 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · TEST / PLAY, xem trước quỹ đạo, triển khai (Task 18)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre#out { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #fixture { position: absolute; left: -9999px; top: 0; width: 946px; height: 692px; }
+  </style>
+  <link rel="stylesheet" href="../css/theme.css">
+  <link rel="stylesheet" href="../css/components.css">
+  <link rel="stylesheet" href="../css/pendant.css">
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 18 — FWD/BWD · TEST START · PLAY · quỹ đạo xem trước · triển khai có kiểm chứng</h3>
+  <pre id="out">Đang chạy…</pre>
+  <div id="fixture"></div>
+  <script type="module">
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Sim } from '../js/control/sim.js';
+    import { RUN, CYCLES } from '../js/control/teach/jobRunner.js';
+    import { loadJobs } from '../js/control/teach/jobProgram.js';
+    import { planPath } from '../js/control/teach/pathPlan.js';
+    import { flattenJob } from '../js/control/teach/stepRun.js';
+    import { jobSources } from '../js/control/teach/jobProgram.js';
+    import { SAMPLE_JOBS } from '../js/control/teach/sampleJobs.js';
+    import { parseProgram } from '../js/control/inform/parser.js';
+    import { DryRun } from '../js/control/teach/dryRun.js';
+    import { PROGRAMS } from '../js/control/inform/programs/index.js';
+    import { OWNER, BIN_CAPACITY } from '../js/control/cellModel.js';
+    import { leadAtP1 } from '../js/control/workFlags.js';
+    import { ERR } from '../js/control/inform/interpreter.js';
+    import { MM, DEG, angleDiff } from '../js/utils/math.js';
+    import * as THREE from 'three';
+    import { Pendant } from '../js/ui/pendant/pendant.js';
+    import { TabInform } from '../js/ui/tabInform.js';
+    import { buildRobotView } from '../js/robots/robotCell.js';
+    import { GhostRobots } from '../js/scene/ghostRobot.js';
+    import { PathPreviewView } from '../js/scene/pathPreview.js';
+
+    const DT = C.SIM_DT;
+    const IDS = C.ROBOT_IDS;
+    const TCP_MAX = C.TEACH.MAX_TCP_SPEED_MM_S;
+    let clock = 0;
+    const later = () => (clock += 10000);
+
+    const steps = (sim, n) => { for (let i = 0; i < n; i++) sim.step(DT); };
+    const seconds = (sim, s) => steps(sim, Math.round(s / DT));
+    function until(sim, cond, limit, label, each) {
+      const max = Math.round(limit / DT);
+      for (let n = 0; n <= max; n++) {
+        if (cond()) return n;
+        sim.step(DT);
+        if (each) each();
+      }
+      throw new Error(`quá ${limit} s mô phỏng: ${label} — ${sim.pendant.message.text}`);
+    }
+    const okR = (r, label = '') => { assertTrue(r.ok, `${label} ${r.reason || ''}`); return r; };
+    const refused = (r, part, label = '') => {
+      assertEq(r.ok, false, `${label}: phải bị từ chối`);
+      assertTrue(r.reason.includes(part), `${label}: lý do "${r.reason}" thiếu "${part}"`);
+    };
+    const tcpOf = (y) => y.getTcp();
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    const atPoint = (y, id) => {
+      const p = y.positions.get(id); const f = tcpOf(y);
+      return Math.max(Math.hypot(f.x / MM - p.x, f.y / MM - p.y, f.z / MM - p.z), Math.abs(angleDiff(f.yaw, p.rz * DEG)) / DEG);
+    };
+    const sameQ = (a, b) => a.every((v, i) => v === b[i]);
+    const nestAt = (sim, s) => { const id = sim.model.nestBody(sim.table.nestAtStation(s)); return id ? sim.model.get(id) : null; };
+    function assertConserved(sim, label) {
+      assertEq(sim.model.validate().join('; '), '', `${label}: model`);
+      const s = sim.model.stats;
+      const alive = [...sim.model.products.values()].filter((p) => p.kind === 'body' && p.owner.kind !== OWNER.IN_BIN).length;
+      assertEq(s.spawned, s.ngBinned + s.discarded + s.okPacked + alive, `${label}: bảo toàn vật`);
+      assertEq(sim.zoneGuard.count, 0, `${label}: ZONE VIOLATION`);
+    }
+
+    /** Sim ở TEACH, SERVO ON READY, đang giữ Enable, đã nạp job mẫu của robot. */
+    function teach(id = 'R1', { samples = true } = {}) {
+      const sim = new Sim();
+      const p = sim.pendant;
+      p.setRobot(id);
+      okR(p.setMode('TEACH'));
+      p.setSpeed('HIGH'); p.servoOnReady(); p.enableKey(true, later());
+      const t = sim.teaching;
+      if (samples && Object.keys(SAMPLE_JOBS[id]).length) okR(t.jobs.loadSamples());
+      return { sim, p, t, y: sim.yrcs[id], runner: sim.runner, ed: t.jobs };
+    }
+    /** Tạo job người dùng từ các dòng lệnh (thêm khung NOP … END) và chọn nó. */
+    function makeJob(u, name, body) {
+      okR(u.sim.teachStore.setJob(u.p.robotId, name, ['NOP', ...body, 'END']));
+      okR(u.ed.select(name));
+      return u;
+    }
+    function toPlay(u) {
+      okR(u.p.setMode('PLAY'));
+      okR(u.p.servoOnReady());
+      return u;
+    }
+    /** Pendant ở PLAY với job `name` của robot `id`. */
+    function play(id, name, cycle = '1 CYCLE') {
+      const u = teach(id);
+      okR(u.ed.select(name));
+      toPlay(u);
+      u.runner.setCycle(cycle);
+      return u;
+    }
+
+    /** Giữ FWD (+1) / BWD (−1) tới khi bước xong. @returns {{line:string, vmax:number, steps:number}} */
+    function stepTo(u, dir, label = '') {
+      const r = u.runner.steps.press(dir);
+      okR(r, label);
+      let vmax = 0; let prev = tcpOf(u.y); let n = 0;
+      while (u.runner.steps.moving) {
+        u.sim.step(DT); n++;
+        const cur = tcpOf(u.y);
+        vmax = Math.max(vmax, dist(prev, cur) / MM / DT);
+        prev = cur;
+        assertTrue(n < 5000, `${label}: bước không kết thúc`);
+      }
+      u.runner.steps.release();
+      return { at: `${u.ed.name}:${u.ed.cursor}:${r.pos}`, pos: r.pos, vmax, steps: n };
+    }
+
+    // ───────────────────────── 1. FWD / BWD ─────────────────────────
+    section('1 · FWD / BWD: đúng thứ tự lệnh MOV (CALL mở tại chỗ), buông là dừng ≤ 1 bước, TCP ≤ 250 mm/s');
+    const moveList = (u, root) => flattenJob(jobSources(u.t, u.y.id), root, u.y.positions)
+      .filter((e) => /^MOV/.test(e.node.op)).map((e) => `${e.job}:${e.line}:${e.node.pos}`);
+
+    test('MAIN-21: FWD đi lần lượt mọi lệnh MOV của PICK-P1 rồi PLACE-S1; BWD đi ngược đúng thứ tự', () => {
+      const u = teach('R1');
+      okR(u.ed.select('MAIN-21'));
+      const want = moveList(u, 'MAIN-21');
+      assertEq(want.map((s) => s.split(':')[2]).join(), 'P001,P010,P011,P012,P011,P010,P020,P021,P022,P021,P020,P001');
+      const fwd = [];
+      for (let i = 0; i < want.length; i++) {
+        const r = stepTo(u, 1, `FWD ${i}`);
+        fwd.push(r.at);
+        assertTrue(atPoint(u.y, r.pos) < 0.001, `FWD ${i}: chưa tới ${r.pos}`);
+        assertTrue(r.vmax <= TCP_MAX + 1e-6, `FWD ${i}: ${r.vmax} mm/s`);
+      }
+      assertEq(fwd.join(' '), want.join(' '), 'thứ tự FWD');
+      refused(u.runner.steps.press(1), 'hết lệnh MOV');
+      const back = [];
+      for (let i = want.length - 2; i >= 0; i--) {
+        const r = stepTo(u, -1, `BWD ${i}`);
+        back.push(r.at);
+        assertTrue(atPoint(u.y, r.pos) < 0.001, `BWD ${i}: chưa tới ${r.pos}`);
+        assertTrue(r.vmax <= TCP_MAX + 1e-6);
+      }
+      assertEq(back.join(' '), want.slice(0, -1).reverse().join(' '), 'thứ tự BWD');
+      refused(u.runner.steps.press(-1), 'hết lệnh MOV');
+      assertEq(u.sim.zoneGuard.count, 0);
+      assertEq(u.y.tool.isHolding, false, 'FWD/BWD chỉ di chuyển, không chạy DOUT');
+    });
+
+    test('buông FWD / nhả Enable / mất focus giữa đường ⇒ dừng ngay trong 1 bước; giữ lại đi nốt đúng điểm đó', () => {
+      const stops = {
+        'buông FWD': (u) => u.runner.steps.release(),
+        'nhả Shift': (u) => u.p.enableKey(false),
+        'mất focus': (u) => u.p.releaseAll(),
+      };
+      for (const [name, stop] of Object.entries(stops)) {
+        const u = teach('R4');
+        okR(u.ed.select('MAIN-22C'));
+        stepTo(u, 1);
+        const r = okR(u.runner.steps.press(1));
+        steps(u.sim, 40);
+        assertEq(u.runner.steps.moving, true, name);
+        stop(u);
+        const q = u.y.q.slice();
+        steps(u.sim, 60);
+        assertTrue(sameQ(q, u.y.q), `${name}: robot còn đi`);
+        assertTrue(atPoint(u.y, r.pos) > 1, `${name}: chưa dừng giữa đường`);
+        u.p.enableKey(false); u.p.servoOnReady(); u.p.enableKey(true, later());
+        const again = stepTo(u, 1, name);
+        assertEq(again.pos, r.pos, `${name}: giữ lại phải đi nốt cùng điểm`);
+        assertTrue(atPoint(u.y, r.pos) < 0.001);
+      }
+    });
+
+    test('buông giữa đường rồi BWD thì quay lại điểm trước; INCH đi bằng tốc độ LOW', () => {
+      const u = teach('R1');
+      okR(u.ed.select('PICK-P1'));
+      stepTo(u, 1); const a = stepTo(u, 1);
+      okR(u.runner.steps.press(1)); steps(u.sim, 20); u.runner.steps.release();
+      const b = stepTo(u, -1);
+      assertEq(b.pos, a.pos);
+      assertTrue(atPoint(u.y, a.pos) < 0.001);
+      u.p.setSpeed('INCH');
+      const c = stepTo(u, 1);
+      assertTrue(c.vmax <= C.TEACH.SPEED.LOW.linear_mm_s + 1e-6, `${c.vmax} mm/s`);
+    });
+
+    /** Job R3 đi cung tròn qua 3 góc contour. */
+    const ARC_JOB = ['MOVJ P001 VJ=40.00', 'MOVJ P021 VJ=40.00', 'MOVL P022 V=100.0', 'MOVC P022 V=40.0', 'MOVC P032 V=40.0',
+      'MOVC P042 V=40.0', 'MOVL P041 V=100.0', 'MOVJ P001 VJ=40.00'];
+    test('MOVC: FWD đi đúng cung, buông giữa cung giữ lại đi tiếp; BWD đi ngược chính cung đó', () => {
+      const u = makeJob(teach('R3'), 'ARC', ARC_JOB);
+      const centre = u.y.positions.get('P012');
+      const radius = Math.SQRT2 * C.R3_CONTOUR_HALF / MM;
+      const onCircle = () => Math.abs(Math.hypot(tcpOf(u.y).x / MM - centre.x, tcpOf(u.y).y / MM - centre.y) - radius);
+      for (let i = 0; i < 4; i++) stepTo(u, 1);            // P001, P021, P022 (MOVL), P022 (MOVC đầu nhóm)
+      let worst = 0;
+      for (const [dir, pos] of [[1, 'P032'], [1, 'P042'], [-1, 'P032'], [-1, 'P022']]) {
+        okR(u.runner.steps.press(dir));
+        for (let k = 0; k < 20; k++) { u.sim.step(DT); worst = Math.max(worst, onCircle()); }
+        u.runner.steps.release();
+        okR(u.runner.steps.press(dir), 'giữ lại giữa cung');
+        while (u.runner.steps.moving) { u.sim.step(DT); worst = Math.max(worst, onCircle()); }
+        u.runner.steps.release();
+        assertTrue(atPoint(u.y, pos) < 0.001, `${dir} → ${pos}: ${u.p.message.text}`);
+      }
+      assertTrue(worst < 0.05, `lệch cung ${worst} mm`);
+      assertEq(u.sim.zoneGuard.count, 0);
+    });
+
+    test('FWD bị từ chối: ngoài TEACH, thiếu Enable', () => {
+      const u = teach('R1');
+      u.p.enableKey(false); refused(u.runner.steps.press(1), 'Enable');
+      u.p.setMode('PLAY'); refused(u.runner.steps.press(1), 'TEACH');
+      u.p.setMode('REMOTE'); refused(u.runner.steps.press(1), 'TEACH');
+    });
+
+    // ───────────────────────── 1b. TEST START ─────────────────────────
+    section('INTERLOCK + TEST START: giữ để chạy cả job, buông là HOLD; TCP ≤ 250 mm/s; con trỏ bám lệnh');
+    test('thiếu INTERLOCK bị từ chối; giữ chạy hết MAIN-21 qua nhiều lần buông, con trỏ bám cả job được CALL', () => {
+      const u = teach('R1');
+      okR(u.ed.select('MAIN-21'));
+      u.sim.sandbox.supplyBody(false);
+      const body = leadAtP1(u.sim.model);
+      refused(u.runner.testPress(), 'INTERLOCK');
+      u.runner.setInterlockKey(true);
+      const seenJobs = new Set();
+      let vmax = 0; let holds = 0; let prev = tcpOf(u.y);
+      while (u.runner.state !== RUN.DONE) {
+        okR(u.runner.testPress());
+        u.runner.setInterlockKey(false);                     // chỉ cần INTERLOCK lúc nhấn
+        for (let k = 0; k < 150 && u.runner.state !== RUN.DONE; k++) {
+          const i = u.runner.info();                          // con trỏ bám trạng thái ở đầu bước (trễ ≤ 1 bước)
+          u.sim.step(DT);
+          const cur = tcpOf(u.y); vmax = Math.max(vmax, dist(prev, cur) / MM / DT); prev = cur;
+          if (i.line >= 0 && u.runner.state === RUN.RUNNING) {
+            seenJobs.add(i.job);
+            assertEq(`${u.ed.name}:${u.ed.cursor}`, `${i.job}:${i.line}`, 'con trỏ');
+          }
+        }
+        u.runner.testRelease();
+        if (u.runner.state !== RUN.DONE) {
+          holds++;
+          const q = u.y.q.slice(); const at = u.runner.info().line;
+          steps(u.sim, 40);
+          assertTrue(sameQ(q, u.y.q), 'buông TEST START mà robot còn đi');
+          assertEq(u.runner.info().line, at, 'HOLD mà job vẫn chạy');
+          assertEq(u.runner.state, RUN.HOLD);
+          u.runner.setInterlockKey(true);
+        }
+        assertTrue(holds < 200, 'TEST không kết thúc');
+      }
+      assertTrue(holds >= 3, `chỉ HOLD ${holds} lần`);
+      assertTrue(['PICK-P1', 'PLACE-S1'].every((j) => seenJobs.has(j)), [...seenJobs].join());
+      steps(u.sim, 1);
+      assertEq(u.ed.name, 'MAIN-21', 'xong thì con trỏ trở về job gốc của lượt chạy');
+      assertTrue(vmax <= TCP_MAX + 1e-6, `${vmax} mm/s`);
+      assertTrue(vmax > TCP_MAX * 0.9, `trần TCP chưa được chạm tới (${vmax}) — phép đo không có ý nghĩa`);
+      assertEq(nestAt(u.sim, 0)?.id, body.id);
+      assertConserved(u.sim, 'TEST MAIN-21');
+    });
+
+    function startTest(u, job = 'MAIN-21') {
+      okR(u.ed.select(job));
+      u.runner.toggleInterlock();
+      okR(u.runner.testPress());
+      steps(u.sim, 60);
+      assertEq(u.runner.state, RUN.RUNNING);
+    }
+    test('nhả Enable / bóp mạnh / mất focus / E-Stop giữa TEST ⇒ HOLD ngay; RESET E-Stop KHÔNG tự chạy tiếp', () => {
+      const stops = {
+        'nhả Enable': (u) => u.p.enableKey(false),
+        'bóp mạnh': (u) => u.p.squeeze(),
+        'mất focus': (u) => u.p.releaseAll(),
+        'E-Stop': (u) => u.sim.io.set('DI_02', 0),
+      };
+      for (const [name, stop] of Object.entries(stops)) {
+        const u = teach('R1');
+        u.sim.sandbox.supplyBody(false);
+        startTest(u);
+        stop(u);
+        steps(u.sim, 1);
+        const q = u.y.q.slice();
+        steps(u.sim, 60);
+        assertTrue(sameQ(q, u.y.q), `${name}: robot còn đi`);
+        assertEq(u.runner.state, RUN.HOLD, name);
+        assertEq(u.runner.testHeld, false, name);
+        if (name === 'E-Stop') {
+          u.sim.io.set('DI_02', 1); u.sim.io.pulse('DI_03'); seconds(u.sim, 1);
+          assertEq(u.sim.plc.state, 'IDLE');
+          assertTrue(sameQ(q, u.y.q), 'RESET xong robot tự chạy tiếp');
+          assertEq(u.runner.interlock, false, 'E-Stop nhả INTERLOCK');
+          u.p.enableKey(false); u.p.servoOnReady(); u.p.enableKey(true, later());
+          u.runner.toggleInterlock(); okR(u.runner.testPress()); steps(u.sim, 30);
+          assertTrue(!sameQ(q, u.y.q), 'chạy tiếp được sau khi giữ lại');
+          assertEq(u.sim.plc.alarm, null);
+        }
+      }
+    });
+
+    test('HOLD rồi jog, hoặc sửa job / điểm job đang dùng ⇒ huỷ lượt chạy, TEST START sau chạy lại từ đầu', () => {
+      const cases = {
+        'jog khi HOLD': (u) => {
+          u.p.setCoord('JOINT'); okR(u.p.pressAxis(0, 1)); steps(u.sim, 20); u.p.releaseAxis(0, 1); steps(u.sim, 2);
+        },
+        'sửa job được CALL': (u) => {
+          const lines = u.sim.teachStore.job('R1', 'PICK-P1');
+          okR(u.sim.teachStore.setJob('R1', 'PICK-P1', [...lines.slice(0, -1), 'NOP', 'END'])); steps(u.sim, 2);
+        },
+      };
+      for (const [name, act] of Object.entries(cases)) {
+        const u = teach('R1');
+        u.sim.sandbox.supplyBody(false);
+        startTest(u);
+        u.runner.testRelease();
+        act(u);
+        assertEq(u.runner.current, null, name);
+        assertEq(u.y.run, null, name);
+        assertEq(u.y.interp.currentJob, 'R1', `${name}: trả lại job của chu trình`);
+        assertEq(u.y.status, 'WAITING', name);
+      }
+    });
+
+    test('đổi chế độ / robot huỷ lượt chạy, trả đúng job gốc đang chờ; về REMOTE tắt đèn job đã bật và AUTO chạy tốt', () => {
+      const u = teach('R2');
+      okR(u.ed.select('MAIN-R2'));
+      u.sim.sandbox.setSwitch('I4', true); u.sim.sandbox.prepareS2();
+      const factory = u.y.interp;
+      u.runner.toggleInterlock(); okR(u.runner.testPress());
+      until(u.sim, () => u.y.out[C.PANEL_IO.OUT.Q4], 40, 'Q4');
+      assertTrue(u.y.interp !== factory);
+      u.runner.testRelease();
+      u.p.setRobot('R3');
+      assertTrue(u.sim.yrcs.R2.interp === factory, 'đổi robot');
+      u.p.setMode('REMOTE'); u.sim.sandbox.setSwitch('I4', false);
+      assertEq(u.sim.yrcs.R2.out[C.PANEL_IO.OUT.Q4], false);
+      assertEq(u.sim.yrcs.R2.isHome(), true);
+      u.sim.demo.setEnabled(true); seconds(u.sim, 60);
+      assertTrue(u.sim.plc.cycles >= 3, `${u.sim.plc.cycles} chu kỳ`);
+      assertEq(u.sim.plc.alarm, null);
+      assertConserved(u.sim, 'sau TEST');
+    });
+
+    // ───────────────────────── 2. PLAY job mẫu trên vật thật ─────────────────────────
+    section('2 · PLAY 5 job mẫu bằng công tắc ảo trên vật thật (qua nút START của Pendant)');
+    const Q = (u, name) => u.y.out[C.PANEL_IO.OUT[name]];
+    /** Bật I4 → chờ đèn → đo độ dài xung → tắt I4. @returns số bước đèn sáng */
+    function cycleI4(u, lamp) {
+      u.sim.sandbox.setSwitch('I4', true);
+      until(u.sim, () => Q(u, lamp), 40, `chờ ${lamp}`);
+      u.sim.sandbox.setSwitch('I4', false);
+      const n = until(u.sim, () => !Q(u, lamp), 3, `${lamp} tắt`);
+      until(u.sim, () => u.y.status === 'WAITING', 3, 'về chờ I4');
+      return n;
+    }
+    function snapsOf(u) {
+      const snaps = [];
+      u.y.tool.events.on('released', (e) => snaps.push(e.snap / MM));
+      return snaps;
+    }
+
+    test('MAIN-21 (1 CYCLE): thân từ P1 vào nest S1 (≤ 0.1 mm), job dừng ở DONE, robot về HOME', () => {
+      const u = play('R1', 'MAIN-21');
+      u.sim.sandbox.supplyBody(false);
+      const body = leadAtP1(u.sim.model);
+      const snaps = snapsOf(u);
+      okR(u.runner.start());
+      until(u.sim, () => u.runner.state === RUN.DONE, 40, 'MAIN-21');
+      assertEq(nestAt(u.sim, 0)?.id, body.id);
+      assertTrue(snaps.length === 1 && snaps[0] <= 0.1, `lệch đặt ${snaps}`);
+      assertEq(u.y.isHome(), true);
+      seconds(u.sim, 1); assertEq(u.runner.state, RUN.DONE, '1 CYCLE không tự lặp');
+      assertEq(u.sim.sandbox.lessons.length, 0);
+      assertConserved(u.sim, 'MAIN-21');
+    });
+
+    test('MAIN-22A: mỗi lần bật I4 một thân P1 → S1, xung Q4 dài 1.00 s ± 1 bước', () => {
+      const u = play('R1', 'MAIN-22A');
+      u.sim.sandbox.setAutoSupply(true); u.sim.sandbox.setAutoClearS1(true); u.sim.sandbox.supplyBody(false);
+      const snaps = snapsOf(u);
+      okR(u.runner.start());
+      seconds(u.sim, 3); assertEq(u.y.status, 'WAITING'); assertEq(nestAt(u.sim, 0), null);
+      const seen = new Set();
+      for (let k = 0; k < 3; k++) {
+        assertNear(cycleI4(u, 'Q4'), 1 / DT, 1, 'Q4 (bước)');
+        seen.add(nestAt(u.sim, 0).id);
+        assertConserved(u.sim, `MAIN-22A #${k}`);
+      }
+      assertEq(seen.size, 3);
+      assertTrue(snaps.every((s) => s <= 0.1), `lệch đặt ${snaps}`);
+      assertEq(u.runner.state, RUN.RUNNING);
+    });
+
+    test('MAIN-22B: I7 ON ⇒ thân NG vào thùng phế + Q5, I000 đếm; đầy ⇒ Q7 + PAUSE; START chạy tiếp; I7 OFF ⇒ S1 + Q4', () => {
+      const u = play('R1', 'MAIN-22B');
+      const s = u.sim.sandbox;
+      s.setAutoSupply(true); s.setAutoClearS1(true); s.setSwitch('I7', true); s.supplyBody();
+      okR(u.runner.start());
+      for (let k = 1; k < BIN_CAPACITY; k++) {
+        assertNear(cycleI4(u, 'Q5'), 1 / DT, 1, 'Q5');
+        assertEq(u.y.vars.get('I', 0), k); assertEq(u.sim.model.stats.ngBinned, k); assertEq(Q(u, 'Q7'), false);
+      }
+      s.setSwitch('I4', true);
+      until(u.sim, () => u.runner.state === RUN.PAUSE, 40, 'đầy thùng phế');
+      assertEq(Q(u, 'Q7'), true); assertEq(u.y.vars.get('I', 0), BIN_CAPACITY); assertEq(u.sim.model.binList.length, BIN_CAPACITY);
+      seconds(u.sim, 2); assertEq(u.runner.state, RUN.PAUSE, 'tự chạy tiếp khi chưa nhấn START');
+      s.setSwitch('I4', false); okR(u.runner.start()); seconds(u.sim, 1.5);
+      assertEq(Q(u, 'Q7'), false); assertEq(u.y.vars.get('I', 0), 0); assertEq(u.y.status, 'WAITING');
+      s.setSwitch('I7', false);
+      assertNear(cycleI4(u, 'Q4'), 1 / DT, 1, 'Q4');
+      assertTrue(nestAt(u.sim, 0) !== null && !nestAt(u.sim, 0).isNG);
+      assertEq(u.sim.model.stats.ngBinned, BIN_CAPACITY); assertEq(s.lessons.length, 0);
+      assertConserved(u.sim, 'MAIN-22B');
+    });
+
+    test('MAIN-22C (AUTO, tự cấp phôi): 4 thành phẩm vào đúng ô k0…k3 theo I000 rồi Q6; lượt hai sang thùng mới', () => {
+      const u = play('R4', 'MAIN-22C', '1 CYCLE');
+      const s = u.sim.sandbox;
+      s.setAutoSupply(true); okR(s.prepareS4());
+      const slots = [];
+      u.sim.model.events.on('transfer', (e) => { if (e.to === OWNER.IN_CARTON) slots.push(`${e.owner.carton}:${e.owner.slot}:${u.y.vars.get('I', 0)}`); });
+      const cartons = [];
+      for (let round = 0; round < 2; round++) {
+        okR(u.runner.start());
+        let on = 0; let first = -1;
+        until(u.sim, () => u.runner.state === RUN.DONE && !Q(u, 'Q6'), 150, `lượt ${round + 1}`, () => {
+          if (Q(u, 'Q6')) { on++; if (first < 0) first = slots.length; }
+        });
+        assertNear(on, 1 / DT, 1, 'Q6');
+        assertEq(first, (round + 1) * 4, 'Q6 chỉ sau sản phẩm thứ 4');
+        const got = slots.slice(round * 4).map((x) => x.split(':'));
+        assertEq(got.map((g) => g[1]).join(), '0,1,2,3', 'thứ tự ô');
+        assertEq(got.map((g) => g[2]).join(), '0,1,2,3', 'ô đúng theo I000');
+        assertEq(new Set(got.map((g) => g[0])).size, 1, 'cùng một thùng');
+        cartons.push(got[0][0]);
+        assertConserved(u.sim, `MAIN-22C lượt ${round + 1}`);
+        if (round === 0) okR(s.prepareS4());
+      }
+      assertTrue(cartons[0] !== cartons[1]); assertEq(s.lessons.length, 0);
+    });
+
+    test('MAIN-R2: bật I4 ⇒ nắp lên thân tại S2 (≤ 0.5 mm) + Q4', () => {
+      const u = play('R2', 'MAIN-R2');
+      u.sim.sandbox.setAutoSupply(true); okR(u.sim.sandbox.prepareS2());
+      const snaps = snapsOf(u);
+      okR(u.runner.start());
+      const bodies = new Set();
+      for (let k = 0; k < 2; k++) {
+        assertNear(cycleI4(u, 'Q4'), 1 / DT, 1, 'Q4');
+        const body = nestAt(u.sim, 1);
+        assertTrue(!!body.lidId, 'thân đã có nắp');
+        bodies.add(body.id);
+        assertConserved(u.sim, `MAIN-R2 #${k}`);
+      }
+      assertTrue(snaps.length === 2 && snaps.every((x) => x <= 0.5), `lệch nắp ${snaps}`);
+      assertEq(bodies.size, 2);
+    });
+
+    section('PLAY: chu kỳ STEP / 1 CYCLE / AUTO, HOLD, điều kiện START');
+    test('STEP: mỗi START chạy đúng một lệnh (bỏ qua NOP / chú thích / nhãn), con trỏ đứng ở lệnh sắp chạy', () => {
+      const u = makeJob(teach('R1'), 'STEPS', ["'chu thich", 'SET I001 0', '*L', 'INC I001', 'NOP', 'DOUT OT#(5) ON', 'TIMER T=0.20',
+        'INC I001', 'CALL JOB:SUB', 'INC I001']);
+      u.sim.teachStore.setJob('R1', 'SUB', ['NOP', 'ADD I001 10', 'END']);
+      toPlay(u).runner.setCycle('STEP');
+      const log = [];
+      for (let k = 0; k < 20 && u.runner.state !== RUN.DONE; k++) {
+        okR(u.runner.start());
+        seconds(u.sim, 0.5);
+        log.push(`${u.y.vars.get('I', 1)}@${u.ed.name}:${u.ed.cursor}`);
+        if (u.runner.state !== RUN.DONE) assertEq(u.runner.state, RUN.STEP);
+      }
+      assertEq(log.join(' '),
+        '0@STEPS:4 1@STEPS:6 1@STEPS:7 1@STEPS:8 2@STEPS:9 2@SUB:1 12@STEPS:10 13@STEPS:11');
+      assertEq(u.runner.state, RUN.DONE);
+    });
+
+    test('1 CYCLE dừng sau một lượt; AUTO lặp không cắt xung đang đếm; đổi chu kỳ giữa chừng có hiệu lực', () => {
+      const u = makeJob(teach('R3'), 'LOOPS', ['INC I002', 'PULSE OT#(5) T=0.30', 'TIMER T=0.10']);
+      toPlay(u).runner.setCycle('1 CYCLE');
+      okR(u.runner.start()); seconds(u.sim, 2);
+      assertEq(u.y.vars.get('I', 2), 1); assertEq(u.runner.state, RUN.DONE); assertEq(Q(u, 'Q4'), false);
+      u.runner.setCycle('AUTO'); okR(u.runner.start()); seconds(u.sim, 1);
+      assertTrue(u.y.vars.get('I', 2) >= 9, `AUTO mới chạy ${u.y.vars.get('I', 2)}`);
+      assertTrue(u.runner.info().cycles >= 7);
+      u.runner.setCycle('1 CYCLE'); seconds(u.sim, 0.5);
+      const n = u.y.vars.get('I', 2); seconds(u.sim, 1);
+      assertEq(u.y.vars.get('I', 2), n); assertEq(u.runner.state, RUN.DONE);
+      assertEq(CYCLES.join(), 'STEP,1 CYCLE,AUTO');
+    });
+
+    test('HOLD đứng ngay trong 1 bước, TIMER / xung đóng băng; START chạy tiếp liền mạch đúng đích', () => {
+      const u = play('R1', 'MAIN-21');
+      u.sim.sandbox.supplyBody(false);
+      okR(u.runner.start()); seconds(u.sim, 0.7);
+      okR(u.runner.hold());
+      const q = u.y.q.slice(); const line = u.y.currentLine;
+      seconds(u.sim, 3);
+      assertTrue(sameQ(q, u.y.q)); assertEq(u.y.currentLine, line); assertEq(u.runner.state, RUN.HOLD);
+      refused(u.runner.hold(), 'HOLD');
+      okR(u.runner.start()); until(u.sim, () => u.runner.state === RUN.DONE, 40, 'chạy tiếp');
+      assertConserved(u.sim, 'HOLD'); assertTrue(nestAt(u.sim, 0) !== null);
+    });
+
+    test('PLAY chạy tốc độ lập trình (nhanh hơn TEST), không cần Enable; E-Stop ⇒ HOLD, RESET không tự chạy', () => {
+      const u = play('R1', 'MAIN-21');
+      u.sim.sandbox.supplyBody(false);
+      okR(u.runner.start());
+      let vmax = 0; let prev = tcpOf(u.y);
+      for (let k = 0; k < 100; k++) { u.sim.step(DT); const c = tcpOf(u.y); vmax = Math.max(vmax, dist(prev, c) / MM / DT); prev = c; }
+      assertTrue(vmax > TCP_MAX, `PLAY bị kẹp tốc độ: ${vmax}`);
+      u.p.releaseAll(); seconds(u.sim, 0.2); assertEq(u.runner.state, RUN.RUNNING, 'mất focus không dừng PLAY');
+      u.sim.io.set('DI_02', 0); steps(u.sim, 1);
+      const q = u.y.q.slice(); seconds(u.sim, 1);
+      assertEq(u.runner.state, RUN.HOLD); assertTrue(sameQ(q, u.y.q));
+      u.sim.io.set('DI_02', 1); u.sim.io.pulse('DI_03'); seconds(u.sim, 1);
+      assertTrue(sameQ(q, u.y.q), 'tự chạy sau RESET');
+      refused(u.runner.start(), 'SERVO ON READY');
+      u.p.servoOnReady(); okR(u.runner.start());
+      until(u.sim, () => u.runner.state === RUN.DONE, 40, 'xong');
+      assertConserved(u.sim, 'E-Stop PLAY');
+    });
+
+    test('START bị chặn: không ở PLAY, chưa SERVO ON, job lỗi cú pháp, CALL job không có, điểm chưa dạy', () => {
+      const u = teach('R1');
+      refused(u.runner.start(), 'PLAY');
+      okR(u.p.setMode('PLAY')); refused(u.runner.start(), 'Servo OFF');
+      const cases = [['BAD1', ['JUMP *NOWHERE'], 'NOWHERE'], ['BAD2', ['CALL JOB:MISSING'], 'MISSING'],
+        ['BAD3', ['MOVJ P150 VJ=10'], 'P150']];
+      u.p.servoOnReady();
+      for (const [name, body, part] of cases) {
+        makeJob(u, name, body);
+        refused(u.runner.start(), part, name);
+        assertEq(u.y.run, null);
+      }
+    });
+
+    test('lỗi khi đang chạy (vòng lặp treo, tràn biến) chỉ dừng job người dùng: ghi alarm, không chốt E-Stop', () => {
+      for (const [body, code] of [[['*L', 'JUMP *L'], ERR.LOOP_LIMIT], [['SET B001 255', 'INC B001'], ERR.VAR_OVERFLOW]]) {
+        const u = makeJob(teach('R2'), 'ERRJOB', body);
+        seconds(u.sim, 0.1);                                  // job gốc chạy tới chỗ chờ IN#(1)
+        toPlay(u); okR(u.runner.start()); seconds(u.sim, 0.5);
+        assertEq(u.runner.state, RUN.ERROR); assertEq(u.p.message.code, code);
+        assertEq(u.y.fault, null); assertEq(u.sim.plc.state, 'IDLE'); assertEq(u.sim.plc.alarm, null);
+        assertTrue(u.sim.plc.alarms.some((a) => a.msg.includes(code)));
+        u.p.setMode('REMOTE'); assertEq(u.y.status, 'WAITING');
+      }
+    });
+
+    // ───────────────────────── 3. Xem trước quỹ đạo ─────────────────────────
+    section('3 · Quỹ đạo xem trước trùng quỹ đạo chạy thật (< 0.1 mm); đoạn ra ngoài vùng tô đỏ và chặn PLAY');
+    function distToPolyline(p, pts) {
+      let best = Infinity;
+      for (let i = 3; i < pts.length; i += 3) {
+        const ax = pts[i - 3]; const ay = pts[i - 2]; const az = pts[i - 1];
+        const dx = pts[i] - ax; const dy = pts[i + 1] - ay; const dz = pts[i + 2] - az;
+        const len = dx * dx + dy * dy + dz * dz;
+        const k = len > 0 ? Math.max(0, Math.min(1, ((p.x - ax) * dx + (p.y - ay) * dy + (p.z - az) * dz) / len)) : 0;
+        best = Math.min(best, Math.hypot(p.x - ax - k * dx, p.y - ay - k * dy, p.z - az - k * dz));
+      }
+      return best;
+    }
+    /** Chạy PLAY và so từng mẫu TCP với đoạn xem trước của đúng dòng đang chạy. */
+    function comparePath(u, root, drive) {
+      const loaded = loadJobs(u.t, u.y.id, root);
+      assertTrue(loaded.ok);
+      const plan = planPath(u.y, loaded);
+      assertTrue(plan.ok, `${root}: ${plan.bad ? `${plan.bad.job}:${plan.bad.line} ${plan.bad.error}` : 'cắt ngắn'}`);
+      let samples = 0; let worst = 0; let key = ''; let prev = tcpOf(u.y);
+      const covered = new Set();
+      const each = () => {
+        const i = u.runner.info();
+        const node = i && u.y.interp.jobs[i.job].nodes[i.line];
+        const cur = tcpOf(u.y);
+        if (dist(prev, cur) > 1e-9) {
+          const segs = plan.segments.filter((s) => `${s.job}:${s.line}` === key);
+          let d = Math.min(Infinity, ...segs.map((s) => distToPolyline(cur, s.points)));
+          // bước vừa kết thúc một đoạn và khởi động đoạn kế: mẫu có thể thuộc đoạn mới
+          if (d > 1e-4) d = Math.min(d, ...plan.segments.map((s) => distToPolyline(cur, s.points)));
+          worst = Math.max(worst, d / MM); samples++; covered.add(key);
+        }
+        prev = cur;
+        if (node && /^MOV/.test(node.op)) key = `${i.job}:${i.line}`;
+      };
+      drive(each);
+      return { samples, worst, covered, plan };
+    }
+
+    test('MAIN-21, MAIN-22C, MAIN-R2, job MOVC: ≥ 1000 mẫu chạy thật cách đường xem trước < 0.1 mm', () => {
+      const report = [];
+      let total = 0;
+      const check = (label, u, root, drive) => {
+        const r = comparePath(u, root, drive);
+        assertTrue(r.worst < 0.1, `${label}: lệch ${r.worst.toFixed(4)} mm`);
+        assertTrue(r.samples > 100, `${label}: chỉ ${r.samples} mẫu`);
+        total += r.samples; report.push(`${label} ${r.samples}/${r.worst.toFixed(4)}`);
+      };
+      const toDone = (u) => (each) => { okR(u.runner.start()); until(u.sim, () => u.runner.state === RUN.DONE, 150, 'xong', each); };
+
+      let u = play('R1', 'MAIN-21'); u.sim.sandbox.supplyBody(false);
+      check('MAIN-21', u, 'MAIN-21', toDone(u));
+      u = play('R4', 'MAIN-22C'); u.sim.sandbox.setAutoSupply(true); u.sim.sandbox.prepareS4();
+      check('MAIN-22C', u, 'MAIN-22C', toDone(u));
+      u = play('R2', 'MAIN-R2'); u.sim.sandbox.prepareS2();
+      check('MAIN-R2', u, 'MAIN-R2', (each) => {
+        u.sim.sandbox.setSwitch('I4', true); okR(u.runner.start());
+        until(u.sim, () => Q(u, 'Q4'), 40, 'Q4', each);
+      });
+      u = makeJob(teach('R3'), 'ARC', ARC_JOB); toPlay(u);
+      check('ARC', u, 'ARC', toDone(u));
+      assertTrue(total >= 1000, `chỉ ${total} mẫu — ${report.join(' · ')}`);
+      window.__PATH_REPORT__ = `${total} mẫu — ${report.join(' · ')} (job mẫu/số mẫu/lệch lớn nhất mm)`;
+    });
+
+    test('5 job mẫu và 4 job gốc đều có quỹ đạo dự kiến hợp lệ từ HOME', () => {
+      for (const id of IDS) {
+        const u = teach(id);
+        for (const name of [id, ...Object.keys(SAMPLE_JOBS[id])]) {
+          const loaded = loadJobs(u.t, id, name);
+          assertTrue(loaded.ok, `${id} ${name}: ${JSON.stringify(loaded.errors[0])}`);
+          const plan = planPath(u.y, loaded);
+          assertTrue(plan.ok, `${id} ${name}: ${plan.bad ? `${plan.bad.job}:${plan.bad.line} ${plan.bad.error}` : 'cắt ngắn'}`);
+          assertTrue(plan.segments.length > 0);
+        }
+      }
+    });
+
+    /** R4: hai điểm sát mép Tây của vùng Z4. MOVL giữa chúng đi thẳng trong vùng; MOVJ vòng quanh J1 thì ra ngoài. */
+    function edgePoints(u) {
+      const cfg = C.ROBOTS.R4;
+      [['P100', -0.10, 0.26], ['P101', -0.10, 1.24]].forEach(([id, x, z]) => {
+        const bf = C.worldToBf(cfg, x, C.WORK_Y + 0.2, z);
+        const rz = u.y.positions.get('P001').rz;
+        okR(u.sim.teachStore.setPoint('R4', id, { x: bf.x_mm, y: bf.y_mm, z: bf.z_mm, rz }), id);
+      });
+    }
+    const OUT_JOB = ['MOVL P100 V=300.0', 'MOVJ P101 VJ=40.00', 'MOVJ P001 VJ=40.00'];
+
+    test('đoạn ra ngoài vùng: tô đỏ đúng dòng, các đoạn khác xanh, PLAY bị chặn — robot không nhúc nhích', () => {
+      const u = teach('R4'); edgePoints(u); makeJob(u, 'OUT', OUT_JOB);
+      const plan = planPath(u.y, loadJobs(u.t, 'R4', 'OUT'));
+      assertEq(plan.ok, false);
+      const bad = plan.segments.filter((s) => !s.ok);
+      assertTrue(bad.some((s) => s.line === 2 && s.error.includes('vùng')), JSON.stringify(bad.map((s) => [s.line, s.error])));
+      assertTrue(plan.segments.find((s) => s.line === 1).ok);
+      toPlay(u);
+      const q = u.y.q.slice();
+      refused(u.runner.start(), 'quỹ đạo');
+      seconds(u.sim, 1);
+      assertTrue(sameQ(q, u.y.q)); assertEq(u.y.run, null);
+    });
+
+    test('TEST START / FWD trên đoạn đó dừng TRƯỚC khi ra khỏi vùng: 0 vi phạm, không E-Stop', () => {
+      const a = teach('R4'); edgePoints(a); makeJob(a, 'OUT', OUT_JOB);
+      a.runner.toggleInterlock(); okR(a.runner.testPress());
+      until(a.sim, () => a.runner.state === RUN.ERROR, 40, 'bị chặn');
+      assertEq(a.y.interp.errorCode, ERR.ZONE_BLOCKED);
+      assertEq(a.sim.zoneGuard.count, 0); assertEq(a.y.fault, null); assertEq(a.sim.plc.state, 'IDLE');
+      const b = teach('R4'); edgePoints(b); makeJob(b, 'OUT', OUT_JOB);
+      stepTo(b, 1);
+      okR(b.runner.steps.press(1));
+      seconds(b.sim, 15);
+      assertEq(b.runner.steps.moving, false);
+      assertTrue(b.p.message.text.includes('vùng'), b.p.message.text);
+      assertEq(b.sim.zoneGuard.count, 0); assertEq(b.y.fault, null);
+    });
+
+    test('đoạn không dựng được quỹ đạo (thiếu điểm) cũng tô đỏ; preview dùng đúng bảng điểm sau SET P1##', () => {
+      const u = teach('R3');
+      const jobs = { T: parseProgram(['MOVJ P021 VJ=20', 'MOVL P177 V=100.0']) };   // parse không kèm bảng điểm
+      const plan = planPath(u.y, { jobs, root: 'T' });
+      assertEq(plan.ok, false); assertEq(plan.bad.line, 1); assertTrue(plan.bad.error.includes('P177'), plan.bad.error);
+      makeJob(u, 'COPYP', ['SET P120 P022', 'MOVJ P021 VJ=20', 'MOVL P120 V=100.0']);
+      const p2 = planPath(u.y, loadJobs(u.t, 'R3', 'COPYP'));
+      assertTrue(p2.ok, p2.bad?.error); assertEq(p2.segments.length, 2);
+    });
+
+    test('PreviewModel: robot bóng tại P### đang chọn (VARIABLE / dòng MOV), quỹ đạo đỏ có ghi chú; tắt hoặc đóng Pendant thì ẩn', () => {
+      const u = teach('R4'); edgePoints(u); makeJob(u, 'OUT', OUT_JOB);
+      const pv = u.sim.preview;
+      pv.refresh('job');
+      assertEq(pv.ghost, null, 'dòng NOP không có điểm'); assertEq(pv.noteKind, 'error'); assertTrue(pv.plan.segments.length >= 2);
+      u.ed.setCursor(2); pv.refresh('job');
+      assertEq(pv.ghost.pointId, 'P101');
+      const f = u.y.kin.fk(pv.ghost.q);
+      assertNear(f.x / MM, u.y.positions.get('P101').x, 1e-6); assertNear(f.y / MM, u.y.positions.get('P101').y, 1e-6);
+      u.t.points.select('P012'); pv.refresh('variable'); assertEq(pv.ghost.pointId, 'P012');
+      u.t.points.select('P150'); pv.refresh('variable'); assertEq(pv.ghost, null);
+      const v = pv.planVersion; pv.refresh('variable'); assertEq(pv.planVersion, v, 'không đổi thì không tính lại');
+      pv.refresh(null); assertEq(pv.plan, null); assertEq(pv.ghost, null);
+      pv.refresh('job'); pv.setEnabled(false); pv.refresh('job'); assertEq(pv.plan, null);
+    });
+
+    // ───────────────────────── 4. Triển khai có kiểm chứng ─────────────────────────
+    section('4 · Chỉ thay job gốc khi chạy khô ≥ 20 chu kỳ đạt; job lỗi không bao giờ được triển khai');
+    const factoryFramed = (id) => ['NOP', ...PROGRAMS[id], 'END'];
+    function cell(id, name, lines) {
+      const u = teach(id, { samples: false });
+      okR(u.sim.teachStore.setJob(id, name, lines));
+      okR(u.ed.select(name));
+      return u;
+    }
+    const dry = (u, job) => {
+      const r = u.sim.deploy.startDryRun(u.y.id, job);
+      if (!r.ok) return { passed: false, reason: r.reason, cycles: 0 };
+      return u.sim.deploy.runDryRunToEnd();
+    };
+    const snapshot = (sim) => JSON.stringify([sim.time, sim.model.stats, sim.plc.cycles, IDS.map((i) => sim.yrcs[i].q)]);
+
+    test('bản sao job gốc của cả 4 robot đạt chạy khô (≥ 20 chu kỳ); ô thật không bị đụng tới', () => {
+      for (const id of IDS) {
+        const u = cell(id, `${id}-MINE`, factoryFramed(id));
+        const before = snapshot(u.sim);
+        const report = dry(u, `${id}-MINE`);
+        assertTrue(report.passed, `${id}: ${report.reason}`);
+        assertTrue(report.cycles >= C.DEPLOY.MIN_CYCLES, `${id}: ${report.cycles} chu kỳ`);
+        if (id === 'R1') assertTrue(report.work.ok > 0 && report.work.ng > 0, 'R1 phải gặp cả OK lẫn NG');
+        if (id === 'R4') assertEq(report.work.slots.join(), '0,1,2,3');
+        assertEq(snapshot(u.sim), before, `${id}: chạy khô làm đổi ô thật`);
+        assertEq(u.sim.yrcs[id].mainJob, id, 'chưa bấm triển khai thì chưa thay');
+      }
+    });
+
+    test('triển khai ⇒ chu trình chạy job người dùng, bắt tay đúng; khôi phục ⇒ trở lại job gốc và vẫn chạy tốt', () => {
+      const u = cell('R2', 'R2-MINE', factoryFramed('R2'));
+      refused(u.sim.deploy.deploy('R2', 'R2-MINE'), 'chưa chạy khô');
+      assertTrue(dry(u, 'R2-MINE').passed);
+      okR(u.sim.deploy.deploy('R2', 'R2-MINE'));
+      assertEq(u.sim.deploy.jobOf('R2'), 'R2-MINE'); assertEq(u.y.mainJob, 'R2-MINE');
+      u.p.setMode('REMOTE'); u.sim.demo.setEnabled(true); seconds(u.sim, 150);
+      assertEq(u.y.interp.currentJob, 'R2-MINE');
+      assertTrue(u.sim.plc.cycles >= 12, `${u.sim.plc.cycles}`); assertEq(u.sim.plc.alarm, null);
+      assertTrue(u.sim.model.stats.okPacked >= 4, 'dây chuyền vẫn ra sản phẩm');
+      assertConserved(u.sim, 'chu trình job triển khai');
+      refused(u.sim.deploy.restore('R2'), 'RUN');
+      u.sim.demo.setEnabled(false); u.sim.io.pulse('DI_01');
+      until(u.sim, () => u.sim.plc.state === 'IDLE', 40, 'STOP');
+      okR(u.sim.deploy.restore('R2'));
+      assertEq(u.y.mainJob, 'R2'); assertEq(u.y.activeNodes().map((n) => n.raw).join('|'), PROGRAMS.R2.join('|'));
+      const c = u.sim.plc.cycles; u.sim.demo.setEnabled(true); seconds(u.sim, 120);
+      assertTrue(u.sim.plc.cycles >= c + 8); assertEq(u.sim.plc.alarm, null);
+      assertConserved(u.sim, 'sau khôi phục');
+    });
+
+    const mutate = (id, fn) => fn(factoryFramed(id));
+    const without = (id, text) => mutate(id, (l) => l.filter((x) => x !== text));
+    const BAD = [
+      ['không báo OT#(3)', 'R2', () => without('R2', 'DOUT OT#(3) ON'), 'kẹt'],
+      ['báo DONE nhưng không đặt nắp', 'R2', () => ['NOP', '*TOP', 'WAIT IN#(1)=ON', 'DOUT OT#(3) ON', 'WAIT IN#(1)=OFF',
+        'DOUT OT#(3) OFF', 'JUMP *TOP', 'END'], 'chưa có nắp'],
+      ['bật lại OT#(3) ngay sau khi PLC hạ lệnh', 'R3',
+        () => mutate('R3', (l) => l.flatMap((x) => (x === 'JUMP *TOP' ? ['DOUT OT#(3) ON', x] : [x]))), 'kẹt'],
+      ['xung OT#(3) tắt sớm', 'R3', () => mutate('R3', (l) => l.map((x) => (x === 'DOUT OT#(3) ON' ? 'PULSE OT#(3) T=0.02' : x))), ''],
+      ['không siết', 'R3', () => without('R3', 'DOUT OT#(2) ON'), 'chưa được siết'],
+      ['không lặp (END)', 'R2', () => without('R2', 'JUMP *TOP'), 'END'],
+      ['PAUSE trong chu trình', 'R2', () => mutate('R2', (l) => ['NOP', 'PAUSE', ...l.slice(1)]), 'PAUSE'],
+      ['vòng lặp treo', 'R2', () => ['NOP', '*L', 'JUMP *L', 'END'], 'LOOP_LIMIT'],
+      ['R1 bỏ qua cờ NG', 'R1', () => without('R1', 'JUMP *NG IF IN#(3)=ON'), 'thả vật sai chỗ'],
+      ['R4 luôn chọn ô k0', 'R4', () => mutate('R4', (l) => l.filter((x) => !/^JUMP \*.* IF IN#\([34]\)/.test(x))), ''],
+      ['job mẫu cần công tắc I4', 'R1', () => SAMPLE_JOBS.R1['MAIN-22A'], 'kẹt'],
+    ];
+    for (const [label, id, build, part] of BAD) {
+      test(`job lỗi — ${label}: chạy khô KHÔNG đạt, không triển khai được, chu trình vẫn dùng job gốc`, () => {
+        const u = cell(id, 'CANDIDATE', build());
+        if (id === 'R1') {
+          okR(u.sim.teachStore.setJob('R1', 'PICK-P1', SAMPLE_JOBS.R1['PICK-P1']));
+          okR(u.sim.teachStore.setJob('R1', 'PLACE-S1', SAMPLE_JOBS.R1['PLACE-S1']));
+        }
+        const report = dry(u, 'CANDIDATE');
+        assertEq(report.passed, false, `${label} lại đạt`);
+        assertTrue(report.reason.includes(part), `${label}: "${report.reason}"`);
+        assertEq(u.sim.deploy.deploy(id, 'CANDIDATE').ok, false);
+        assertEq(u.y.mainJob, id); assertEq(u.sim.deploy.jobOf(id), id);
+        assertEq(u.sim.plc.alarm, null); assertEq(u.sim.zoneGuard.count, 0);
+      });
+    }
+    test('job lỗi — chuyển động ra ngoài vùng trong chu trình: chạy khô bắt được ZONE VIOLATION; lỗi cú pháp bị chặn ngay', () => {
+      const u = teach('R4', { samples: false }); edgePoints(u);
+      okR(u.sim.teachStore.setJob('R4', 'CANDIDATE', ['NOP', '*TOP', 'WAIT IN#(1)=ON', ...OUT_JOB, 'JUMP *TOP', 'END']));
+      const report = dry(u, 'CANDIDATE');
+      assertEq(report.passed, false); assertTrue(/ZONE|vùng/.test(report.reason), report.reason);
+      assertEq(u.sim.zoneGuard.count, 0, 'ô thật không bị ảnh hưởng');
+      okR(u.sim.teachStore.setJob('R4', 'SYNTAX', ['NOP', 'JUMP *X', 'END']));
+      const bad = dry(u, 'SYNTAX');
+      assertEq(bad.passed, false); assertTrue(bad.reason.includes('*X'), bad.reason);
+      refused(u.sim.deploy.startDryRun('R4', 'R4'), 'Job gốc');
+    });
+
+    test('bộ kiểm bắt tay: OT#(3) bật khi chưa có lệnh, bật hai lần, tắt sớm đều bị bắt', () => {
+      const check = (frames) => {
+        const clone = new Sim();
+        const d = new DryRun({ sim: clone, robotId: 'R2' });
+        let last = '';
+        for (const [in1, out3] of frames) last = last || d._handshake({ in: [false, in1, false], out: [false, false, false, out3], tool: {} });
+        return last;
+      };
+      assertTrue(check([[false, false], [false, true]]).includes('chưa cấp lệnh'));
+      assertTrue(check([[true, false], [true, true], [true, false]]).includes('chưa hạ lệnh'));
+      assertEq(check([[true, false], [true, true], [false, true], [false, false]]), '');
+    });
+
+    test('sửa job / điểm sau khi chạy khô ⇒ phải chạy khô lại; sửa job đang triển khai ⇒ tự khôi phục job gốc', () => {
+      const u = cell('R3', 'R3-MINE', factoryFramed('R3'));
+      assertTrue(dry(u, 'R3-MINE').passed);
+      const edited = factoryFramed('R3'); edited.splice(1, 0, "'sua");
+      okR(u.sim.teachStore.setJob('R3', 'R3-MINE', edited));
+      refused(u.sim.deploy.deploy('R3', 'R3-MINE'), 'đã đổi');
+      assertTrue(dry(u, 'R3-MINE').passed);
+      okR(u.sim.deploy.deploy('R3', 'R3-MINE'));
+      okR(u.sim.teachStore.setJob('R3', 'OTHER', ['NOP', 'END']));
+      assertEq(u.y.mainJob, 'R3-MINE', 'sửa job không liên quan thì giữ nguyên');
+      okR(u.sim.teachStore.setJob('R3', 'R3-MINE', factoryFramed('R3')));
+      assertEq(u.y.mainJob, 'R3'); assertTrue(u.sim.plc.alarms.some((a) => a.msg.includes('khôi phục job gốc')));
+      assertTrue(dry(u, 'R3-MINE').passed); okR(u.sim.deploy.deploy('R3', 'R3-MINE'));
+      u.sim.teachStore.removeJob('R3', 'R3-MINE');
+      assertEq(u.y.mainJob, 'R3', 'xoá job đang triển khai');
+    });
+
+    test('lần chạy khô cũ hết hiệu lực khi robot khác đổi job chu trình hoặc biến B/I/D đổi', () => {
+      const u = cell('R2', 'R2-MINE', factoryFramed('R2'));
+      okR(u.sim.teachStore.setJob('R3', 'R3-MINE', factoryFramed('R3')));
+      assertTrue(dry(u, 'R2-MINE').passed);
+      okR(u.sim.deploy.startDryRun('R3', 'R3-MINE')); assertTrue(u.sim.deploy.runDryRunToEnd().passed);
+      okR(u.sim.deploy.deploy('R3', 'R3-MINE'));
+      refused(u.sim.deploy.deploy('R2', 'R2-MINE'), 'robot khác');
+      assertTrue(dry(u, 'R2-MINE').passed, 'chạy khô lại cùng job R3 đã triển khai');
+      u.y.vars.set('I', 5, 7);
+      refused(u.sim.deploy.deploy('R2', 'R2-MINE'), 'biến');
+      assertTrue(dry(u, 'R2-MINE').passed); okR(u.sim.deploy.deploy('R2', 'R2-MINE'));
+      assertEq(u.sim.deploy.jobOf('R2'), 'R2-MINE'); assertEq(u.sim.deploy.jobOf('R3'), 'R3-MINE');
+      u.p.setMode('REMOTE'); u.sim.demo.setEnabled(true); seconds(u.sim, 80);
+      assertTrue(u.sim.plc.cycles >= 5); assertEq(u.sim.plc.alarm, null);
+      assertConserved(u.sim, 'hai job triển khai cùng lúc');
+    });
+
+    test('triển khai / khôi phục chỉ khi ô rảnh, robot ở HOME, tool rỗng, không có lượt chạy dở', () => {
+      const u = cell('R2', 'R2-MINE', factoryFramed('R2'));
+      assertTrue(dry(u, 'R2-MINE').passed);
+      u.p.setCoord('JOINT'); okR(u.p.pressAxis(0, 1)); steps(u.sim, 20); u.p.releaseAxis(0, 1); steps(u.sim, 2);
+      refused(u.sim.deploy.deploy('R2', 'R2-MINE'), 'HOME');
+      okR(u.p.startGoto('HOME')); seconds(u.sim, 5); u.p.stopGoto();
+      u.p.toggleOutput(1);
+      u.sim.setup.model.ensureLid();
+      okR(u.sim.deploy.deploy('R2', 'R2-MINE'));
+      u.p.setMode('REMOTE'); u.sim.io.pulse('DI_00'); seconds(u.sim, 1);
+      refused(u.sim.deploy.restore('R2'), 'RUN');
+    });
+
+    // ───────────────────────── Giao diện & View 3D ─────────────────────────
+    section('Pendant (DOM thật): hàng TEST, bảng PLAY, triển khai · View 3D: robot bóng và đường quỹ đạo');
+    const fixture = document.getElementById('fixture');
+    let current = null;
+    function makeUi(id = 'R1') {
+      if (current) current.dispose();
+      const sim = new Sim();
+      const ui = new Pendant(fixture, sim.pendant);
+      current = ui;
+      sim.pendant.setRobot(id);
+      ui.open();
+      const $ = (sel) => ui.root.querySelector(sel);
+      const click = (sel) => { assertTrue(!!$(sel), `thiếu ${sel}`); $(sel).click(); };
+      click('.pd-mode[data-mode="TEACH"]'); click('.pd-servo'); click('.pd-latch'); click('.pd-samples');
+      const choose = (name) => { $('.pd-jobsel').value = name; $('.pd-jobsel').dispatchEvent(new Event('change')); };
+      return { sim, ui, p: sim.pendant, t: sim.teaching, y: sim.yrcs[id], runner: sim.runner, ed: sim.teaching.jobs, $, click, choose };
+    }
+    const pointer = (node, type) => node.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    const key = (node, type, k, code, o = {}) => {
+      const e = new KeyboardEvent(type, { key: k, code, bubbles: true, cancelable: true, ...o });
+      node.dispatchEvent(e);
+      return e;
+    };
+    const stays = (u, n, label) => { const q = u.y.q.slice(); steps(u.sim, n); assertTrue(sameQ(q, u.y.q), label); };
+    const moves = (u, n, label) => { const q = u.y.q.slice(); steps(u.sim, n); assertTrue(!sameQ(q, u.y.q), label); };
+
+    test('chuột: giữ FWD / BWD đi, buông dừng; INTERLOCK + giữ TEST chạy, buông HOLD; con trỏ tô dòng đang chạy', () => {
+      const u = makeUi('R1');
+      u.choose('MAIN-21'); u.sim.sandbox.supplyBody(false);
+      pointer(u.$('.pd-stepfwd'), 'pointerdown'); steps(u.sim, 1); pointer(u.$('.pd-stepfwd'), 'pointerup');
+      pointer(u.$('.pd-stepfwd'), 'pointerdown'); moves(u, 20, 'FWD không đi'); pointer(u.$('.pd-stepfwd'), 'pointerup');
+      stays(u, 30, 'buông FWD');
+      pointer(u.$('.pd-bwd'), 'pointerdown'); moves(u, 10, 'BWD không đi'); pointer(u.$('.pd-bwd'), 'pointerleave');
+      stays(u, 30, 'rời chuột khỏi BWD');
+      u.choose('MAIN-21');
+      pointer(u.$('.pd-teststart'), 'pointerdown'); stays(u, 20, 'TEST chạy khi chưa có INTERLOCK');
+      pointer(u.$('.pd-teststart'), 'pointerup');
+      assertTrue(u.$('.pd-message').textContent.includes('INTERLOCK'));
+      u.click('.pd-interlock'); assertEq(u.$('.pd-interlock').classList.contains('armed'), true);
+      pointer(u.$('.pd-teststart'), 'pointerdown'); moves(u, 60, 'TEST không chạy'); u.ui.update();
+      assertEq(u.$('.pd-teststart').classList.contains('running'), true);
+      const cur = u.ui.root.querySelector('.pd-jobline.cur');
+      assertTrue(!!cur && cur.textContent.includes(u.y.interp.jobs[u.y.interp.currentJob].nodes[u.y.currentLine].raw), 'dòng tô sáng');
+      assertEq(u.$('.pd-jobsel').value, u.y.interp.currentJob);
+      pointer(u.$('.pd-teststart'), 'pointerup'); stays(u, 30, 'buông TEST');
+      assertEq(u.runner.state, RUN.HOLD);
+    });
+
+    test('bàn phím: giữ W / Q = FWD / BWD; giữ I rồi T = TEST; phím không lọt ra phím tắt chung; mất focus thì HOLD', () => {
+      const u = makeUi('R1');
+      u.choose('PICK-P1'); u.ui.root.focus();
+      let leaked = 0;
+      const spy = (e) => { if (['KeyQ', 'KeyW', 'KeyI', 'KeyT'].includes(e.code)) leaked++; };
+      window.addEventListener('keydown', spy);
+      key(u.ui.root, 'keydown', 'w', 'KeyW'); steps(u.sim, 2); key(u.ui.root, 'keyup', 'w', 'KeyW');
+      key(u.ui.root, 'keydown', 'w', 'KeyW'); moves(u, 20, 'W'); key(u.ui.root, 'keyup', 'w', 'KeyW'); stays(u, 20, 'nhả W');
+      key(u.ui.root, 'keydown', 'q', 'KeyQ'); moves(u, 10, 'Q'); key(u.ui.root, 'keyup', 'q', 'KeyQ'); stays(u, 20, 'nhả Q');
+      u.choose('PICK-P1'); u.ui.root.focus();
+      key(u.ui.root, 'keydown', 'i', 'KeyI'); key(u.ui.root, 'keydown', 't', 'KeyT');
+      moves(u, 30, 'I+T'); key(u.ui.root, 'keyup', 'i', 'KeyI'); moves(u, 10, 'nhả I thì vẫn chạy');
+      key(u.ui.root, 'keyup', 't', 'KeyT'); stays(u, 20, 'nhả T'); assertEq(u.runner.state, RUN.HOLD);
+      key(u.ui.root, 'keydown', 'i', 'KeyI'); key(u.ui.root, 'keydown', 't', 'KeyT'); moves(u, 10, 'chạy tiếp');
+      window.dispatchEvent(new Event('blur')); stays(u, 20, 'blur'); assertEq(u.runner.state, RUN.HOLD);
+      assertEq(u.runner.interlock, false);
+      window.removeEventListener('keydown', spy);
+      assertEq(leaked, 0, 'phím lọt ra ngoài Pendant');
+    });
+
+    test('PLAY: ẩn phím trục, hiện bảng PLAY; chọn chu kỳ, START / HOLD, gạt I4 ⇒ đèn Q4 sáng', () => {
+      const u = makeUi('R1');
+      u.choose('MAIN-22A'); u.sim.sandbox.setAutoSupply(true); u.sim.sandbox.supplyBody(false);
+      assertEq(u.$('.pd-play').hidden, true); assertEq(u.$('.pd-axes').hidden, false);
+      u.click('.pd-mode[data-mode="PLAY"]');
+      assertEq(u.$('.pd-play').hidden, false); assertEq(u.$('.pd-axes').hidden, true); assertEq(u.$('.pd-testrow').hidden, true);
+      assertEq([...u.ui.root.querySelectorAll('.pd-cycle')].map((b) => b.textContent).join(), 'STEP,1 CYCLE,AUTO');
+      u.click('.pd-cycle[data-cycle="AUTO"]'); assertEq(u.runner.cycle, 'AUTO');
+      u.click('.pd-servo'); u.click('.pd-start');
+      assertEq(u.runner.state, RUN.RUNNING);
+      u.click('.pd-pswitch[data-switch="I4"]'); assertEq(u.y.in[5], true);
+      until(u.sim, () => u.y.out[5], 40, 'Q4'); u.ui.update();
+      assertEq(u.$('.pd-lamp[data-lamp="Q4"]').classList.contains('on') || u.$('.pd-plamps .pd-lamp[data-lamp="Q4"]').classList.contains('on'), true);
+      u.click('.pd-hold'); stays(u, 30, 'HOLD'); assertTrue(u.$('.pd-runstate').textContent.includes('HOLD'));
+      u.click('.pd-mode[data-mode="REMOTE"]'); assertEq(u.y.run, null); assertEq(u.$('.pd-play').hidden, true);
+    });
+
+    test('Triển khai trên Pendant: nút khoá khi chưa chạy khô; chạy khô → báo ĐẠT → Triển khai → Khôi phục job gốc', () => {
+      const u = makeUi('R2');
+      u.choose('R2'); u.click('.pd-jobcopy'); assertEq(u.$('.pd-jobsel').value, 'R2-COPY');
+      u.click('.pd-mode[data-mode="PLAY"]');
+      assertEq(u.$('.pd-deploybtn').classList.contains('locked'), true);
+      assertEq(u.$('.pd-restore').classList.contains('locked'), true);
+      u.click('.pd-deploybtn'); assertEq(u.y.mainJob, 'R2');
+      assertTrue(u.$('.pd-message').textContent.includes('chưa chạy khô'));
+      u.click('.pd-dryrun'); assertEq(u.sim.deploy.running, true);
+      assertEq(u.$('.pd-dryrun').textContent, 'Huỷ chạy khô');
+      u.sim.deploy.pump(600); u.ui.update(); assertTrue(u.$('.pd-report').textContent.includes('Đang chạy khô'));
+      u.sim.deploy.runDryRunToEnd(); u.ui.update();
+      assertTrue(u.$('.pd-report').textContent.includes('ĐẠT'), u.$('.pd-report').textContent);
+      assertEq(u.$('.pd-deploybtn').classList.contains('locked'), false);
+      u.click('.pd-deploybtn'); assertEq(u.y.mainJob, 'R2-COPY');
+      assertTrue(u.$('.pd-cyclejob').textContent.includes('R2-COPY'));
+      u.click('.pd-restore'); assertEq(u.y.mainJob, 'R2');
+      assertTrue(u.$('.pd-cyclejob').textContent.includes('job gốc'));
+    });
+
+    test('không tràn ở vùng 3D 946×692 ở cả TEACH và PLAY: cửa sổ vừa khung, thân không cuộn, hàng nút không bị cắt', () => {
+      const u = makeUi('R2');
+      const fits = (label) => {
+        u.ui.update();
+        assertEq(u.ui.root.offsetWidth, 720, label);
+        assertTrue(u.ui.root.offsetHeight <= 692 - 56, `${label}: cao ${u.ui.root.offsetHeight}px`);
+        const body = u.$('.pd-body');
+        assertTrue(body.scrollHeight <= body.clientHeight + 1, `${label}: thân ${body.scrollHeight} > ${body.clientHeight}`);
+        for (const row of u.ui.root.querySelectorAll('.pd-right .pd-row, .pd-title')) {
+          if (!row.offsetParent) continue;
+          assertTrue(row.scrollWidth <= row.clientWidth + 1, `${label}: ${row.className} ${row.scrollWidth} > ${row.clientWidth}`);
+        }
+      };
+      u.sim.preview.refresh('job'); fits('TEACH');
+      u.p.setCoord('TOOL'); fits('TEACH · TOOL (ghi chú khoá trục dài nhất)');
+      u.click('.pd-mode[data-mode="PLAY"]'); fits('PLAY');
+      u.sim.deploy.report = { robotId: 'R2', job: 'X', passed: false, reason: 'chu kỳ 1: kẹt: 60 s mô phỏng không xong chu kỳ (pha WORK, chưa báo OT#(3), robot chưa về HOME)', cycles: 0 };
+      fits('PLAY · báo cáo dài');
+    });
+
+    test('xem trước trên Pendant: ghi chú xanh / đỏ; nút 👁 3D tắt thì ẩn', () => {
+      const u = makeUi('R4');
+      u.choose('MAIN-22C'); u.sim.preview.refresh(u.ui.previewFocus()); u.ui.update();
+      assertTrue(u.$('.pd-previewnote').textContent.startsWith('✔'), u.$('.pd-previewnote').textContent);
+      edgePoints(u); makeJob(u, 'OUT', OUT_JOB); u.sim.preview.refresh(u.ui.previewFocus()); u.ui.update();
+      assertTrue(u.$('.pd-previewnote').textContent.startsWith('✖'));
+      assertEq(u.$('.pd-previewnote').getAttribute('data-kind'), 'error');
+      u.click('.pd-previewbtn'); u.sim.preview.refresh(u.ui.previewFocus()); u.ui.update();
+      assertEq(u.sim.preview.plan, null); assertEq(u.$('.pd-previewnote').textContent, '');
+      u.click('.pd-previewbtn'); u.ui.close(); assertEq(u.ui.previewFocus(), null);
+    });
+
+    test('View 3D: đoạn xanh / đỏ đúng toạ độ thế giới; robot bóng bán trong suốt tại P###, ẩn khi robot đã ở đó; không rò geometry', () => {
+      const u = teach('R4'); edgePoints(u); makeJob(u, 'OUT', OUT_JOB);
+      const scene = new THREE.Scene();
+      const view = new PathPreviewView(); scene.add(view.group);
+      const ghosts = new GhostRobots({ scene, createRobot: buildRobotView });
+      const pv = u.sim.preview;
+      u.ed.setCursor(2); pv.refresh('job'); view.sync(pv); ghosts.sync(pv);
+      assertTrue(view.group.visible && view.ok.line.visible && view.bad.line.visible);
+      assertEq(`#${view.bad.line.material.color.getHexString()}`, C.PREVIEW.COLOR_BAD);
+      assertEq(`#${view.ok.line.material.color.getHexString()}`, C.PREVIEW.COLOR_OK);
+      const pts = view.ok.line.geometry.getAttribute('position');
+      const first = pv.plan.segments.find((s) => s.ok).points;
+      const w = C.bfToWorld('R4', first[0] / MM, first[1] / MM, first[2] / MM);
+      assertTrue([...Array(pts.count).keys()].some((i) => Math.hypot(pts.getX(i) - w.x, pts.getY(i) - w.y, pts.getZ(i) - w.z) < 1e-4));
+      const ghost = ghosts.visibleGhost;
+      assertTrue(!!ghost, 'không có robot bóng');
+      let meshes = 0;
+      ghost.base.traverse((o) => { if (o.isMesh && o !== ghost.tcpMarker) { meshes++; assertTrue(o.material === ghosts.material && !o.castShadow); } });
+      assertTrue(meshes > 10); assertTrue(ghosts.material.transparent && ghosts.material.opacity < 0.5);
+      scene.updateMatrixWorld(true);
+      const tcp = ghost.getTcpWorld();
+      const goal = u.y.positions.get('P101');
+      const gw = C.bfToWorld('R4', goal.x, goal.y, goal.z);
+      assertTrue(Math.hypot(tcp.x - gw.x, tcp.y - gw.y, tcp.z - gw.z) < 1e-4, 'bóng không đứng tại P101');
+      u.ed.setCursor(3); u.t.points.select('P001'); pv.refresh('variable'); ghosts.sync(pv);
+      assertEq(ghosts.visibleGhost, null, 'robot thật đang ở P001 thì ẩn bóng');
+      const children = scene.children.length;
+      for (let i = 0; i < 40; i++) {
+        pv.refresh(i % 2 ? 'job' : null); view.sync(pv); u.t.points.select(i % 2 ? 'P012' : 'P022'); pv.refresh('variable');
+        ghosts.sync(pv); view.sync(pv);
+      }
+      assertEq(scene.children.length, children, 'rò đối tượng trong scene');
+      pv.refresh(null); view.sync(pv); ghosts.sync(pv);
+      assertEq(view.group.visible, false); assertEq(ghosts.visibleGhost, null);
+    });
+
+    test('tab INFORM bám job đang TEST / PLAY (kể cả job được CALL) và quay về job gốc; không rò listener', () => {
+      const u = play('R1', 'MAIN-21');
+      u.sim.sandbox.supplyBody(false);
+      const box = document.createElement('div'); fixture.appendChild(box);
+      const tab = new TabInform(box, u.sim); tab.onShow();
+      const text = () => [...box.querySelectorAll('.code-line .tx')].map((n) => n.textContent).join('|');
+      tab.update(); assertEq(text(), PROGRAMS.R1.join('|'));
+      const factory = u.y.interp;
+      okR(u.runner.start()); steps(u.sim, 60); tab.update();
+      assertEq(text(), SAMPLE_JOBS.R1['PICK-P1'].join('|'));
+      assertEq(u.y.interp.events.count('exec'), 1); assertEq(factory.events.count('exec'), 0);
+      u.p.setMode('REMOTE'); tab.update(); assertEq(text(), PROGRAMS.R1.join('|'));
+      assertEq(factory.events.count('exec'), 1);
+      tab.onHide(); assertEq(factory.events.count('exec'), 0); box.remove();
+      if (current) { current.dispose(); current = null; }
+    });
+
+    // ───────────────────────── Kiến trúc ─────────────────────────
+    section('Kiến trúc');
+    test('control/ mới là Model thuần; tệp ≤ 400 dòng; quỹ đạo xem trước và bộ điều khiển dùng chung inform/motion.js', async () => {
+      const text = async (f) => (await fetch(`../js/${f}.js`)).text();
+      const files = ['control/inform/motion', 'control/userMotion', 'control/teach/jobProgram', 'control/teach/pathPlan',
+        'control/teach/previewModel', 'control/teach/stepRun', 'control/teach/jobRunner', 'control/teach/dryRun',
+        'control/teach/deploy', 'control/teach/pendantModel', 'control/yrc', 'control/inform/interpreter'];
+      for (const f of files) {
+        const src = await text(f);
+        const code = src.replace(/(^|\s)\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+        assertTrue(!/from 'three'|\bdocument\.|\bwindow\.|localStorage|\bfetch\(|Date\.now|setTimeout|\/(ui|scene|robots)\//.test(code), `${f}.js sai lớp`);
+        assertTrue(src.split('\n').length <= 401, `${f}.js: ${src.split('\n').length} dòng`);
+      }
+      for (const f of ['ui/pendant/playPanel', 'ui/pendant/keypad', 'ui/pendant/pendantInput', 'scene/ghostRobot', 'scene/pathPreview']) {
+        const src = await text(f);
+        assertTrue(!/innerHTML|outerHTML|insertAdjacentHTML/.test(src), `${f}.js dùng innerHTML`);
+        assertTrue(src.split('\n').length <= 401, `${f}.js quá 400 dòng`);
+      }
+      for (const f of ['control/yrc', 'control/teach/pathPlan', 'control/teach/stepRun']) {
+        const src = await text(f);
+        assertTrue(src.includes('buildMotion'), f);
+        assertTrue(!/new Move[JC]\(/.test(src), `${f} tự dựng quỹ đạo`);
+      }
+    });
+
+    run();
+  </script>
+</body>
+</html>

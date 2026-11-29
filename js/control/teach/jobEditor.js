@@ -83,6 +83,15 @@ export class JobEditor {
     this.rev++;
   }
 
+  /** Con trỏ bám lệnh đang chạy (FWD / BWD, TEST, PLAY): chuyển sang job được CALL nếu cần, không đụng buffer. */
+  follow(name, line) {
+    const s = this.state;
+    if (s.name === name && s.cursor === line) return;
+    this.host.disarm();
+    Object.assign(s, { name, cursor: line });
+    this.rev++;
+  }
+
   /** Kiểm ngay dòng buffer đang soạn. */
   bufferCheck() {
     return checkLine(this.buffer, this.host.yrc.positions);

@@ -163,6 +163,28 @@
 .pd-lessons { font-size: 11px; line-height: 1.35; }
 .pd-lesson { color: var(--warn); margin-bottom: 2px; }
 
+/* TEST / PLAY / triển khai (Task 18) */
+.pd-right [hidden] { display: none; }
+.pd-testrow .pd-key { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; gap: 3px; padding: 6px 2px; white-space: nowrap; font-size: 10.5px; }
+.pd-teststart.running, .pd-start.running { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+.pd-hold.running { color: var(--bg-0); background: var(--warn); border-color: var(--warn); }
+.pd-previewnote { font-size: 10px; line-height: 1.35; color: var(--run); overflow-wrap: anywhere; max-height: 41px; overflow: hidden; }
+.pd-previewnote[data-kind="error"] { color: var(--alarm); }
+.pd-previewbtn { white-space: nowrap; }
+.pd-play { display: flex; flex-direction: column; gap: 5px; }
+.pd-cycles .pd-cycle, .pd-start, .pd-hold, .pd-pswitch, .pd-deploy .pd-key { flex: 1 1 auto; white-space: nowrap; }
+.pd-cycle.active { color: var(--bg-0); background: var(--accent); border-color: var(--accent); }
+.pd-start, .pd-hold { padding: 9px 0; }
+.pd-runstate { min-height: 30px; font-size: 10.5px; overflow-wrap: anywhere; }
+.pd-runstate[data-kind="error"], .pd-report[data-kind="error"] { color: var(--alarm); }
+.pd-report[data-kind="good"] { color: var(--run); }
+.pd-pswitch { padding: 4px 2px; font-size: 10.5px; }
+.pd-pswitch.on { color: var(--bg-0); background: var(--run); border-color: var(--run); }
+.pd-plamps { justify-content: space-around; }
+.pd-cyclejob.deployed { color: var(--warn); font-weight: 700; }
+.pd-deploy .pd-key { padding: 5px 4px; font-size: 10.5px; }
+.pd-report { font-size: 10.5px; line-height: 1.35; max-height: 58px; overflow: auto; overflow-wrap: anywhere; }
+
 .pd-message { min-height: 24px; padding: 4px 10px; font-size: 12px; background: var(--bg-0); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pd-message[data-kind="warn"] { color: var(--warn); }
 .pd-message[data-kind="error"] { color: var(--alarm); }

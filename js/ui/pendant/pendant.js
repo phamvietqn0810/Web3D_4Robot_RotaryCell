@@ -70,6 +70,13 @@ export class Pendant {
       b.addEventListener('click', () => { this.model.setRobot(id); this.update(); });
       return b;
     });
+    this.previewBtn = button('pd-robot pd-previewbtn', '👁 3D', bar,
+      'Bật / tắt xem trước trong cảnh 3D: robot "bóng" tại P### đang chọn và quỹ đạo dự kiến của job');
+    this.previewBtn.addEventListener('click', () => {
+      const { preview } = this.model;
+      preview.setEnabled(!preview.enabled);
+      this.update();
+    });
     this.closeBtn = button('pd-close', '×', bar, 'Đóng Pendant (gạt về REMOTE)');
     this.closeBtn.setAttribute('aria-label', 'Đóng Teach Pendant');
     this.closeBtn.addEventListener('click', () => this.close());
@@ -145,6 +152,12 @@ export class Pendant {
     return this.visible;
   }
 
+  /** Màn đang xem — quyết định điểm nào hiện robot "bóng" (null khi Pendant đóng ⇒ ẩn xem trước). */
+  previewFocus() {
+    if (!this.visible) return null;
+    return this.screens.menu === 'variable' ? 'variable' : 'job';
+  }
+
   /** Cập nhật DOM (vòng lặp gọi ≤ 10 Hz; sau thao tác tay gọi ngay). Chỉ ghi khi giá trị đổi. */
   update() {
     if (!this.visible) return;
@@ -164,6 +177,7 @@ export class Pendant {
     setText(this.stat.run, `${RUN_ICON[run]} ${run}`);
     setOn(this.stat.run, 'bad', run === RUN_STATE.ESTOP || run === RUN_STATE.ALARM);
     setOn(this.root, 'latched', m.enable.latched);
+    setOn(this.previewBtn, 'active', !!m.preview?.enabled);
     this.keypad.update();
     this.screens.update();
     setText(this.messageLine, m.message.text);

@@ -70,10 +70,13 @@ Web3D_4Robot_RotaryCell/
 │  ├─ control/                # Model + logic điều khiển (không đụng mesh)
 │  │   plc.js (MP3300)  ioMap.js  interlocks.js  yrc.js (bộ điều khiển robot)
 │  │   inform/{parser.js, interpreter.js, programs/r1.js … r4.js, positions.js}
+│  │   inform/motion.js (GĐ2, Task 18: dựng quỹ đạo MOV — dùng chung cho YRC, FWD/BWD và xem trước)
+│  │   userMotion.js (Task 18: phần của YRC cho job người dùng — TEST/PLAY, bước FWD/BWD, chuyển động có chặn)
 │  │   inform/{variables.js (GĐ2, Task 15: B/I/D), conditions.js (Task 15: điều kiện dùng chung), jbi.js (GĐ2, Task 14: xuất/nạp .JBI)}
 │  │   teach/{pendantModel.js (Task 16), teachStore.js, sampleJobs.js, sandbox.js (Task 17)}   # (GĐ2)
 │  │   teach/{enableSwitch.js, jogController.js, manualJog.js, userFrames.js, pendantDisplay.js}  # (Task 16, tách khỏi pendantModel)
 │  │   teach/{teaching.js, pointEditor.js, jobEditor.js, informList.js, jobSyntax.js, pointCheck.js, teachData.js, jobFiles.js}  # (Task 17: dạy điểm, soạn job, tệp)
+│  │   teach/{jobRunner.js, stepRun.js, jobProgram.js, pathPlan.js, previewModel.js, dryRun.js, deploy.js}  # (Task 18: TEST/PLAY, xem trước, triển khai)
 │  │   udpMock.js (HSES 10040)  cellModel.js (trạng thái vật lý của sản phẩm)  zoneGuard.js  demo.js
 │  └─ ui/                     # DOM/SCADA (không đụng logic)
 │      hud.js  controlBar.js  cameraBar.js  tabs.js  tabOverview.js  tabJog.js  tabInform.js  udpMonitor.js
@@ -81,7 +84,7 @@ Web3D_4Robot_RotaryCell/
 │      tabTheory.js  kinDiagram.js  workspaceMap.js  svg.js      # (GĐ2, Task 13) tab Nguyên lý
 │      docs/{robotDocs.js, fkExplain.js, motominiRef.js}         #   chữ · FK/IK thay số · số liệu máy thật để đối chiếu
 │      tabSource.js  codeView.js (< 120 dòng)  sourceManifest.js # (GĐ2, Task 14) trình xem mã nguồn
-│      pendant/{pendant.js, …}                                   # (GĐ2, Task 16–18) Teach Pendant ảo (jobScreen, variableScreen, trialScreen…)
+│      pendant/{pendant.js, …}                                   # (GĐ2, Task 16–18) Teach Pendant ảo (jobScreen, variableScreen, trialScreen, playPanel…)
 │      files.js                               # (GĐ2, Task 17) tải tệp / đọc tệp người dùng chọn
 └─ tests/                     # trang HTML tự chạy test (không build): harness.js, coords.html, kin.html, layout.html, plc.html …
                               # (GĐ2) theory, source, inform2, frames, pendant, teach, play — tất cả nằm trong all.html
@@ -379,6 +382,8 @@ STOP: kết thúc chu kỳ hiện tại rồi về IDLE.   E-STOP: đóng băng 
 - **Hai lớp điểm (ngoại lệ có kiểm soát của §5.1):** **P001–P099** = điểm nhà máy, sinh từ `config.js` qua `positions.js`, **chỉ đọc**, job gốc `programs/rK.js` và chu trình PLC chỉ dùng lớp này. **P100–P199** = điểm người dùng dạy bằng Pendant, lưu ở `control/teach/teachStore.js` (không ghi vào `config.js`); mỗi điểm phải qua cùng kiểm tra như `validateLayout()` (IK, giới hạn khớp, vùng AABB, ≤ 85 % tầm). Job người dùng được *tham chiếu* P0xx nhưng không sửa được; job người dùng chỉ thay job gốc trong chu trình sau khi chạy headless khô ≥ 20 chu kỳ đạt (Task 18).
 - **I/O dành cho bài tập:** `IN#(5…8)` ↔ công tắc ảo **I4…I7**, `OT#(5…8)` ↔ đèn **Q4…Q7** (Control Panel Hình 14 Bài 1). `IN#(1…4)`/`OT#(1…3)` vẫn dành cho PLC/tool như §6.2.
 - **Tệp `.JBI`:** `inform/jbi.js` xuất/nạp job theo cấu trúc tệp YRC (`/JOB`, `//NAME`, `//POS`, `///NPOS`, `C00000=…`, `//INST`, `NOP … END`); bố cục là mô phỏng theo tinh thần tài liệu Yaskawa. Lệnh di chuyển trong tệp dùng vị trí cục bộ `C#####`; tên `P###` được giữ bằng các dòng chú thích `'PMAP C#####=P###` ngay sau `NOP` (tệp không có PMAP ⇒ cấp tên P100 trở đi).
+- **TEST / PLAY (Task 18):** job người dùng chạy trên bộ thông dịch riêng, job của chu trình đứng yên chờ. Chuyển động của TEST / PLAY / FWD / BWD bị chặn **trước khi** TCP ra khỏi vùng §4.9 (mã `ZONE_BLOCKED`); lỗi của job người dùng chỉ dừng job đó, không chốt E-Stop. Ở TEACH, TCP ≤ 250 mm/s. Xem trước và bộ điều khiển dựng quỹ đạo bằng cùng `inform/motion.js`; xem trước có đoạn đỏ ⇒ chặn PLAY.
+- **Triển khai vào chu trình:** chỉ khi chạy khô trên bản sao của ô đạt (`config.js → DEPLOY`: ≥ 20 chu kỳ, 0 vi phạm vùng, bảo toàn vật, `OT#(3)` chỉ bật khi việc của trạm đã xong). Job / điểm đang triển khai bị sửa ⇒ tự khôi phục job gốc. Không lưu qua lần tải lại trang.
 
 ### 6.5 Giao tiếp UDP YRC1000micro (mô phỏng)
 

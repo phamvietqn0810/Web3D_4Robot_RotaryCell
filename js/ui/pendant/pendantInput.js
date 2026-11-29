@@ -1,6 +1,7 @@
 // Bàn phím của Teach Pendant.
 //   Shift (nghe toàn cửa sổ khi Pendant đang mở ở TEACH) = Enable nấc giữa · Shift+Ctrl / bấm đúp Shift = bóp mạnh.
-//   Phím trục, Space (HIGH SPEED), "." / "," (FAST / SLOW): CHỈ khi Pendant có focus — khi đó chặn phím tắt chung.
+//   Phím trục, Space (HIGH SPEED), "." / "," (FAST / SLOW), Q / W (BWD / FWD), I (INTERLOCK), T (TEST START):
+//   CHỈ khi Pendant có focus — khi đó chặn phím tắt chung.
 //   Phím E (E-STOP chung) không bao giờ bị Pendant chiếm. Mất focus cửa sổ / ẩn trang ⇒ coi như thả hết.
 //   Đang gõ vào ô chữ (dòng buffer, tên job…): Pendant không nhận phím nào — Shift để viết hoa không cấp servo,
 //   chữ A/Z… không làm robot chạy; phím trục đang giữ được buông ngay khi ô chữ nhận focus.
@@ -14,12 +15,22 @@ export const AXIS_KEY_HINTS = Object.freeze(AXIS_CODES.map((pair) => Object.free
 
 const BY_CODE = new Map(AXIS_CODES.flatMap(([minus, plus], axis) => [[minus, [axis, -1]], [plus, [axis, 1]]]));
 
+/** Phím giữ của TEST: [nhấn, buông] trên JobRunner. */
+const RUN_CODES = new Map([
+  ['KeyQ', [(r) => r.steps.press(-1), (r) => r.steps.release()]],
+  ['KeyW', [(r) => r.steps.press(1), (r) => r.steps.release()]],
+  ['KeyI', [(r) => r.setInterlockKey(true), (r) => r.setInterlockKey(false)]],
+  ['KeyT', [(r) => r.testPress(), (r) => r.testRelease()]],
+]);
+export const RUN_KEY_HINTS = Object.freeze({ bwd: 'Q', fwd: 'W', interlock: 'I', test: 'T' });
+
 export class PendantInput {
   /** @param {{root:HTMLElement, model:object, visible:boolean, keypad:object, screens:object, update:()=>void}} pendant */
   constructor(pendant) {
     this.pendant = pendant;
     this._held = new Map();          // code → [axis, dir] đang giữ bằng bàn phím
     this._shifts = new Set();
+    this._runKeys = new Set();       // Q / W / I / T đang giữ
     this._space = false;
     this._off = [];
     listen(window, 'keydown', (e) => this._down(e), this._off, true);
@@ -55,11 +66,16 @@ export class PendantInput {
     if (e.ctrlKey || e.metaKey || e.altKey || !this._focusInside()) return;
     const axis = BY_CODE.get(e.code);
     const speed = e.code === 'Period' ? 1 : (e.code === 'Comma' ? -1 : 0);
-    if (!axis && !speed && e.code !== 'Space') return;
+    const runKey = RUN_CODES.get(e.code);
+    if (!axis && !speed && !runKey && e.code !== 'Space') return;
     e.preventDefault();
     e.stopPropagation();                 // phím trục không được kích phím tắt chung (X = STOP, C = RESET…)
     if (e.repeat) return;
-    if (axis) {
+    if (runKey) {
+      if (this._runKeys.has(e.code)) return;
+      this._runKeys.add(e.code);
+      runKey[0](model.runner);
+    } else if (axis) {
       if (this._held.has(e.code)) return;
       this._held.set(e.code, axis);
       model.pressAxis(axis[0], axis[1]);
@@ -83,7 +99,8 @@ export class PendantInput {
       return;
     }
     const axis = this._held.get(e.code);
-    if (axis) {
+    if (this._runKeys.delete(e.code)) RUN_CODES.get(e.code)[1](pendant.model.runner);
+    else if (axis) {
       this._held.delete(e.code);
       pendant.model.releaseAxis(axis[0], axis[1]);
     } else if (e.code === 'Space' && this._space) {
@@ -99,6 +116,8 @@ export class PendantInput {
   _releaseKeys() {
     for (const [axis, dir] of this._held.values()) this.pendant.model.releaseAxis(axis, dir);
     this._held.clear();
+    for (const code of this._runKeys) RUN_CODES.get(code)[1](this.pendant.model.runner);
+    this._runKeys.clear();
     if (this._space) this.pendant.model.setHighSpeed(false);
     this._space = false;
   }

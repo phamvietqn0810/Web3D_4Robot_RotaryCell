@@ -24,7 +24,7 @@
 | 14 | Trình xem mã nguồn theo robot + xuất tệp `.JBI` | Giai đoạn 2 | 13 | `[x]` |
 | 15 | Mở rộng ngôn ngữ INFORM (tập lệnh Bảng 4 tài liệu TN) + biến B/I/D | Giai đoạn 2 | 12 | `[x]` |
 | 16 | Teach Pendant ảo: chế độ, servo/Enable, hệ toạ độ JOINT/BASE/TOOL/USER, tốc độ tay | Giai đoạn 2 | 13, 15 | `[x]` |
-| 17 | Teaching: dạy điểm P###, soạn job (INSERT/MODIFY/DELETE), lưu/nạp | Giai đoạn 2 | 16 | `[ ]` |
+| 17 | Teaching: dạy điểm P###, soạn job (INSERT/MODIFY/DELETE), lưu/nạp | Giai đoạn 2 | 16 | `[x]` |
 | 18 | Chạy thử/Play job người dùng, xem trước quỹ đạo (ghost), triển khai có kiểm chứng | Giai đoạn 2 | 17 | `[ ]` |
 
 Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12` · Giai đoạn 2: `12 → 13 → 14` · `12 → 15` · `13, 15 → 16 → 17 → 18`
@@ -464,11 +464,11 @@ Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 
 **Mục tiêu:** Bài 1 §4.2 bước **Test** và **Play**, an toàn và trực quan.
 
 **Việc cần làm**
-- [ ] **TEST**: `FWD` / `BWD` (giữ nút: đi tới/lùi về vị trí của lệnh MOV kế tiếp/trước, tốc độ tay; buông là dừng); `INTERLOCK + TEST START` (giữ để chạy cả job, buông là HOLD). Con trỏ dòng bám lệnh đang chạy.
-- [ ] **PLAY**: chọn job, `START` / `HOLD`, chế độ chu kỳ **STEP / 1 CYCLE / AUTO**; I/O `IN#` giả lập bằng công tắc ảo như **Control Panel Hình 14** (I4…I7 ↔ `IN#5…8`, đèn Q4…Q7 ↔ `OT#5…8`; `IN#1…4`/`OT#1…3` vẫn dành cho PLC) để chạy các job mẫu Task 17 trên **vật thật** (cấp vật qua `sandbox.js`).
-- [ ] `scene/ghostRobot.js` + `scene/pathPreview.js`: robot "bóng" bán trong suốt tại điểm P### đang chọn; đường quỹ đạo dự kiến của job (MOVJ = đường cong TCP, MOVL = đoạn thẳng, MOVC = cung) tô xanh/đỏ theo kết quả kiểm vùng/IK **trước khi chạy**.
-- [ ] **Triển khai vào chu trình** (tuỳ chọn, có kiểm chứng): cho phép thay job gốc của một robot bằng job người dùng chỉ khi chạy **headless khô ≥ 20 chu kỳ** (`zoneGuard` 0 vi phạm, bảo toàn vật, `OT#(3)` bắt tay đúng); nút "Khôi phục job gốc".
-- [ ] **Bắt buộc — hồi quy & tài liệu Giai đoạn 2:**
+- [x] **TEST**: `FWD` / `BWD` (giữ nút: đi tới/lùi về vị trí của lệnh MOV kế tiếp/trước, tốc độ tay; buông là dừng); `INTERLOCK + TEST START` (giữ để chạy cả job, buông là HOLD). Con trỏ dòng bám lệnh đang chạy.
+- [x] **PLAY**: chọn job, `START` / `HOLD`, chế độ chu kỳ **STEP / 1 CYCLE / AUTO**; I/O `IN#` giả lập bằng công tắc ảo như **Control Panel Hình 14** (I4…I7 ↔ `IN#5…8`, đèn Q4…Q7 ↔ `OT#5…8`; `IN#1…4`/`OT#1…3` vẫn dành cho PLC) để chạy các job mẫu Task 17 trên **vật thật** (cấp vật qua `sandbox.js`).
+- [x] `scene/ghostRobot.js` + `scene/pathPreview.js`: robot "bóng" bán trong suốt tại điểm P### đang chọn; đường quỹ đạo dự kiến của job (MOVJ = đường cong TCP, MOVL = đoạn thẳng, MOVC = cung) tô xanh/đỏ theo kết quả kiểm vùng/IK **trước khi chạy**.
+- [x] **Triển khai vào chu trình** (tuỳ chọn, có kiểm chứng): cho phép thay job gốc của một robot bằng job người dùng chỉ khi chạy **headless khô ≥ 20 chu kỳ** (`zoneGuard` 0 vi phạm, bảo toàn vật, `OT#(3)` bắt tay đúng); nút "Khôi phục job gốc".
+- [x] **Bắt buộc — hồi quy & tài liệu Giai đoạn 2:**
   - Gắn **toàn bộ trang test mới của Giai đoạn 2** vào `tests/all.html` (chạy tuần tự cùng 10 bộ cũ): `theory.html` (Task 13), `source.html` (Task 14), `inform2.html` (Task 15), `frames.html` + `pendant.html` (Task 16), `teach.html` (Task 17), `play.html` (Task 18). Mỗi task 13–17 khi xong phải tự thêm trang của mình vào `all.html`; Task 18 rà lại đủ danh sách.
   - Cập nhật **`README.md`**: các tab/cửa sổ mới (Nguyên lý, Mã nguồn, Pendant), quy trình TEACH → PROGRAM → TEST → PLAY từng bước, bảng phím tắt Pendant (`Shift` = Enable, nút 🔒), công tắc ảo I4…I7 / đèn Q4…Q7, 5 job mẫu và cách cấp vật chạy thử, cách xuất/nạp JSON & `.JBI`, giới hạn (P001–P099 chỉ đọc, chỉ dạy khi PLC `IDLE`).
 
@@ -592,9 +592,10 @@ Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 
     - **Phím** (Pendant có focus, TEACH): trục 1…6 −/+ = `Z/A X/S C/D V/F B/G N/H` · Space = HIGH SPEED · `,` `.` = SLOW / FAST. Không dùng `E` (giữ cho E-STOP chung). `P` mở/đóng Pendant.
     - Màn **JOB** và **VARIABLE** hiện chỉ xem (soạn/sửa thuộc Task 17). **PLAY** mới có trạng thái chế độ + SERVO ON (chạy job thuộc Task 18).
     - Tệp thêm ngoài danh sách gốc (tách để mỗi tệp ≤ 400 dòng, đã ghi vào CLAUDE.md §2): `control/teach/{enableSwitch,jogController,manualJog,userFrames,pendantDisplay}.js`, `ui/pendant/{keypad,screens,pendantInput,holdButton}.js`.
-  - **Task 17 (đã làm xong mã, chờ nghiệm thu tay):**
+  - **Task 17 (hoàn tất):**
+    - **Nghiệm thu tay — do người dùng xác nhận:** kiểm trực tiếp trên trình duyệt: dạy điểm P100+, giữ FWD di chuyển tới điểm, soạn lệnh trên dòng BUFFER, xuất/nạp tệp JSON và `.JBI` đều hoạt động chính xác; **FPS đạt trên 60** (yêu cầu ≥ 55). Hai mục "Chưa đo" ghi bên dưới (FPS trang thật, hộp chọn tệp / nút tải) được đóng bằng lần nghiệm thu này.
     - Test tự động (máy chủ tĩnh Node): `tests/teach.html` 53/53, `tests/all.html` 416 PASS, 0 FAIL; console sạch. `tests/soak.html?minutes=120` (seed 42) ra đúng số cũ (681 chu kỳ, NG 13.9 %, 145 thùng ra, 0 vi phạm vùng). Trang chính 1366×768: dạy P100 bằng chuột thật; gõ lệnh vào BUFFER bằng bàn phím thật khi servo đang có điện ⇒ robot không nhúc nhích; **tải lại trang ⇒ điểm và job còn nguyên** (adapter `localStorage` thật).
-    - **Chưa đo:** FPS ≥ 55 trên trang thật (khung xem trước chỉ ~2 FPS) ⇒ bảng theo dõi chưa tick `[x]`. Hộp chọn tệp và nút tải tệp trên Pendant chưa bấm thử trên trang thật (phần xuất/nạp được test qua Model).
+    - **Chưa đo ở môi trường làm việc** (khung xem trước chỉ ~2 FPS; đã được người dùng đo / thử tay ở trên): FPS trên trang thật, hộp chọn tệp và nút tải tệp trên Pendant (phần xuất/nạp được test qua Model).
     - 5 job mẫu đã chạy headless trên vật thật (test nạp thẳng vào bộ thông dịch; nút FWD/BWD, TEST START, PLAY vẫn thuộc Task 18).
     - **`P***`:** lệnh MOV lấy từ INFORM LIST mang ô giữ chỗ `P***`. INSERT ghi tư thế hiện tại vào ô P1xx trống kế tiếp; gõ P### tường minh thì chỉ tham chiếu. MODIFY với `P***` giữ nguyên điểm của dòng. MODIFY không ghi lại toạ độ (đổi toạ độ ở Position Variable). INSERT chèn **sau** dòng con trỏ; con trỏ ở END thì chèn trước END. Dòng NOP đầu và END cuối không sửa / xoá được.
     - Dòng sai cú pháp của riêng nó thì ENTER bị từ chối; lỗi phụ thuộc ngữ cảnh (thiếu ENDIF / nhãn / job được CALL, MOVC < 3, điểm chưa dạy) cho phép chèn và tô đỏ trong danh sách. `parser.js` gắn thêm cờ `structural` cho loại sau. `PL>0` tô vàng.
@@ -607,4 +608,18 @@ Sơ đồ: `1 → 2 → 3 ─┐` · `1 → 4 ─┴→ 5 → 6 → 7 → 8 → 
     - `cellModel.stats.discarded` đếm thân bị dọn / thả sai; tab Tổng quan: Tổng = sinh − bị dọn. Xử lý `dropFault` chuyển từ `pendantModel.js` sang `sandbox.js`, nay hiện bài học cho cả robot không gắn Pendant.
     - **Bàn phím:** đang gõ trong ô chữ thì Pendant không nhận phím nào (Shift không phải Enable) và buông ngay phím trục đang giữ.
     - Tệp thêm ngoài danh sách gốc (đã ghi vào CLAUDE.md §2): `control/teach/{teaching,teachData,pointCheck,pointEditor,jobEditor,jobSyntax,jobFiles,informList}.js`, `ui/pendant/{jobScreen,variableScreen,trialScreen,widgets}.js`, `ui/files.js` (`downloadText` chuyển từ `tabSource.js`). `config.js` thêm `PANEL_IO`, `SANDBOX`, `TEACH.{STORAGE_KEY,VERTICAL_TOL,JBI_SAME_TOL}`.
+  - **Task 18 (đã làm xong mã, chờ nghiệm thu tay):**
+    - Test tự động (máy chủ tĩnh Node): `tests/play.html` 53/53; `tests/all.html` 469 PASS, 0 FAIL (18 trang: 10 bộ Giai đoạn 1, đủ 7 trang Giai đoạn 2, `panel`); console sạch. `tests/soak.html?minutes=120` (seed 42) ra đúng số cũ (681 chu kỳ, NG 13.9 %, 145 thùng ra, 0 vi phạm vùng). Quỹ đạo xem trước so với chạy thật: 6584 mẫu, lệch lớn nhất 0.040 mm (cung MOVC của R3; các job khác ≤ 0.006 mm). Tính quỹ đạo ≤ 5.5 ms, chỉ tính lại khi đổi.
+    - Thử trên trang thật 1366×768 (khung trình duyệt của công cụ), bấm chuột thật: xem trước xanh + robot bóng của R4 hiện đúng (200 draw call, ~15.2 k tam giác); PLAY `MAIN-22C` chạy; sao chép job gốc R2 → chạy khô trong vòng lặp chính ĐẠT 20 chu kỳ → Triển khai → REMOTE → START, chu trình chạy `R2-COPY`, 0 vi phạm vùng, console sạch. Thao tác **giữ** (FWD/BWD, TEST START, phím Q/W/I/T) kiểm bằng sự kiện con trỏ / bàn phím trong `play.html`, chưa giữ bằng tay trên trang thật.
+    - **Chưa đo:** FPS ≥ 55 trên trang thật (khung công cụ bị ẩn nên trình duyệt bóp `requestAnimationFrame`; đo riêng: vẽ 1.3 ms/khung khi có xem trước, 1.0 ms khi không) ⇒ bảng theo dõi chưa tick `[x]`.
+    - **README (tiêu chí 5, kiểm tay):** có đủ tab Nguyên lý / Mã nguồn / Pendant (§4–5), quy trình TEACH → PROGRAM → TEST → PLAY (§5.1), bảng phím tắt gồm `Shift` và 🔒 (§5.3), I4…I7 / Q4…Q7 và cấp vật (§5.4), 5 job mẫu (§5.5), triển khai (§5.6), JSON / `.JBI` (§5.7), giới hạn (§5.8).
+    - **Quyết định / chỗ lệch:**
+      - **INTERLOCK** có cả nút bật/tắt (người chỉ dùng chuột không giữ được hai nút) lẫn phím `I`; chỉ cần lúc nhấn TEST START; tự tắt khi xong, đổi chế độ / robot, E-Stop, mất focus.
+      - **FWD / BWD:** mỗi lần giữ đi một bước theo thứ tự viết, `CALL` mở tại chỗ, không xét điều kiện, không chạy lệnh ngoài MOV. BWD đi ngược đúng kiểu nội suy của đoạn vừa tới (cung MOVC đi ngược chiều).
+      - **Khác pendant thật:** dời con trỏ khi HOLD rồi chạy tiếp thì chạy lại từ **đầu** job đang xem (không chạy từ dòng con trỏ). Jog robot hoặc sửa job / điểm khi HOLD thì huỷ lượt chạy.
+      - Job người dùng chạy trên bộ thông dịch riêng (`YRC.attachRun`); chuyển động có chặn chỉ co giãn thời gian nên giữ nguyên hình dạng đường đi. Thêm mã lỗi `ZONE_BLOCKED`. Lỗi job người dùng không đặt `yrc.fault`.
+      - Preview đỏ chỉ chặn **PLAY**; TEST / FWD dựa vào chặn lúc chạy. Preview đi mọi nhánh (thận trọng); `UNTIL` vẽ cả đoạn; quá `PREVIEW.MAX_STATES` thì coi là chưa kiểm hết và chặn PLAY.
+      - Mất focus cửa sổ không dừng PLAY (chỉ dừng chuyển động tay và TEST). PLAY dừng khi mất servo, E-Stop (RESET xong **không** tự chạy tiếp), HOLD, đổi chế độ / robot.
+      - **Chạy khô:** ô thứ hai (seed 42, chép dữ liệu dạy, biến, công tắc, các job đang triển khai), 20…80 chu kỳ; đòi đủ tình huống (R1: OK và NG; R4: 4 ô; R2/R3: ≥ 5 lần). `OT#(3)` được kiểm bằng trạng thái vật (nắp, siết, ô thùng…), không tin lời job. Job triển khai phải tự lặp. Ngoài chữ ký job + điểm, kết quả còn hết hiệu lực khi job chu trình của robot khác hoặc biến của robot đổi (thêm so với kế hoạch).
+      - Tệp thêm ngoài danh sách gốc (đã ghi vào CLAUDE.md §2): `control/inform/motion.js` (tách phần dựng quỹ đạo khỏi `yrc.js`), `control/userMotion.js`, `control/teach/{jobRunner,stepRun,jobProgram,pathPlan,previewModel,dryRun,deploy}.js`, `ui/pendant/playPanel.js`. Thao tác User Frame chuyển từ `pendantModel.js` sang `userFrames.js` để tệp ≤ 400 dòng. `config.js` thêm `PREVIEW`, `DEPLOY`.
   - **Hằng mới sẽ thêm vào `config.js` khi làm task tương ứng:** `INFORM.MAX_INSTR_PER_STEP` (2000), `INFORM.CALL_DEPTH_MAX` (16), `TEACH.FRAME_MIN_MM` (5), `TEACH.MAX_TCP_SPEED_MM_S` (250), `TEACH.ENABLE_LATCH_TIMEOUT_S` (60), `TEACH.USER_P_RANGE` (100…199), `PANEL_IO` (I4…I7 ↔ `IN#5…8`, Q4…Q7 ↔ `OT#5…8`).

@@ -52,6 +52,12 @@ export class Variables {
     for (const arr of Object.values(this._data)) arr.fill(0);
     this.version++;
   }
+
+  /** Chép toàn bộ giá trị từ vùng biến khác (ô chạy khô phải xuất phát từ đúng giá trị của ô thật). */
+  copyFrom(other) {
+    for (const [type, arr] of Object.entries(this._data)) other._data[type].forEach((v, i) => { arr[i] = v; });
+    this.version++;
+  }
 }
 
 /**

@@ -210,7 +210,8 @@ export class JobScreen {
     setText(this.title, `JOB CONTENT · ${ed.name} ${ed.isFactory ? '(job gốc — chỉ xem)' : '(job người dùng)'}`
       + `${errorCount ? ` · ${errorCount} dòng lỗi` : ''}`);
 
-    const running = ed.isFactory && y.interp.currentJob === y.id ? y.currentLine : -1;
+    // dòng đang chạy: job của chu trình hoặc job đang TEST / PLAY, khi đang xem đúng job đó
+    const running = y.interp.currentJob === ed.name ? y.currentLine : -1;
     const cursor = ed.cursor;
     this.rows.forEach((row, i) => {
       setOn(row, 'cur', i === running);

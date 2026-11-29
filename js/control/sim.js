@@ -19,6 +19,9 @@ import { PendantModel } from './teach/pendantModel.js';
 import { TeachStore } from './teach/teachStore.js';
 import { Teaching } from './teach/teaching.js';
 import { Sandbox } from './teach/sandbox.js';
+import { JobRunner } from './teach/jobRunner.js';
+import { PreviewModel } from './teach/previewModel.js';
+import { Deployment } from './teach/deploy.js';
 
 export class Sim {
   /**
@@ -43,7 +46,8 @@ export class Sim {
     // Lỗi chuyển động đặt yrc.fault, PLC tự chốt và ghi alarm nên bỏ qua ở đây.
     for (const id of ROBOT_IDS) {
       const y = this.yrcs[id];
-      y.interp.events.on('error', (e) => { if (!y.fault) this.plc.logAlarm(`${id}: ${e.code} — ${e.message}`); });
+      // (lỗi của lượt TEST / PLAY do jobRunner tự báo)
+      y.events.on('error', (e) => { if (!y.fault && !y.run) this.plc.logAlarm(`${id}: ${e.code} — ${e.message}`); });
     }
     this.zoneGuard = new ZoneGuard(this.yrcs, (msg) => this.plc.latchAlarm(msg));
     this.demo = new AutoDemo({ io: this.io, plc: this.plc });
@@ -65,6 +69,15 @@ export class Sim {
       idleStatus: () => this.idleStatus(),
     });
     this.pendant.sandbox = this.sandbox;
+    this.runner = new JobRunner({
+      pendant: this.pendant, teaching: this.teaching, logAlarm: (msg) => this.plc.logAlarm(msg),
+    });
+    this.preview = new PreviewModel({
+      pendant: this.pendant, teaching: this.teaching, runner: this.runner, yrcs: this.yrcs,
+    });
+    this.deploy = new Deployment({ sim: this, makeSim: (o) => new Sim(o) });
+    this.pendant.preview = this.preview;                // Pendant (View) đọc / gọi qua một đầu mối duy nhất
+    this.pendant.deploy = this.deploy;
     if (this.teachStore.loadError) this.plc.logAlarm(this.teachStore.loadError);
     this.teachStore.events.on('storageError', (e) => this.plc.logAlarm(e.message));
   }
