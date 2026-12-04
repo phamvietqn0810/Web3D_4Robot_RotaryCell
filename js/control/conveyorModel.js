@@ -26,7 +26,13 @@ export class InfeedBelt {
     this.visionBusy = false;
     this.visionId = null;
     this._visionT = 0;
-    this.travelled = 0;           // tổng quãng băng đã chạy (m) — để cuộn texture
+    this.vision = null;           // VisionPipeline (Task 21): có ⇒ kết luận OK/NG lấy từ thị giác, không đọc cờ isNG
+    this.travelled = 0;          // tổng quãng băng đã chạy (m) — để cuộn texture
+  }
+
+  /** Gắn bộ thị giác (chỉ có tác dụng với băng do PLC điều khiển). */
+  attachVision(pipeline) {
+    this.vision = pipeline;
   }
 
   /** Sinh thân mới ở đầu băng nếu còn chỗ. */
@@ -50,6 +56,7 @@ export class InfeedBelt {
     this.visionBusy = true;
     this.visionId = lead.id;
     this._visionT = TIMING.T_VISION;
+    this.model.events.emit('visionTrigger', { id: lead.id });   // DO_08: View chụp ảnh từ camera P1 (Task 19)
     return true;
   }
 
@@ -104,12 +111,27 @@ export class InfeedBelt {
       return;
     }
     this._visionT -= dt;
-    if (this._visionT <= 0) {
+    if (this._visionT > 0) return;
+    if (!this.vision) {                         // đường cũ (không có thị giác): cờ gán sẵn lộ ra sau T_VISION
       p.inspected = true;
       this.visionBusy = false;
       this.model.events.emit('visionDone', { id: p.id, isNG: p.isNG });
       this.visionId = null;
+      return;
     }
+    const r = this.vision.take(p);              // hết phơi sáng: lấy kết quả thị giác (chế độ ảnh: có thể phải chờ View giao ảnh)
+    if (!r) return;
+    this.visionBusy = false;
+    this.visionId = null;
+    if (r.retry) return;                        // PLC thấy `inspected = false` ⇒ trigger lại DO_08
+    if (r.discard) {                            // hết số lần thử: không thấy thân ⇒ dọn thân, báo qua sự kiện
+      this.model.visionStats.notFound++;
+      this.model.events.emit('visionFault', { id: p.id, reason: r.reason });
+      this.model.debugDiscard(p.id);
+      return;
+    }
+    p.vision = r;
+    this.model.setVerdict(p, { ng: r.ng, code: r.code, confidence: r.confidence, plan: r.plan, mode: r.mode });
   }
 }
 

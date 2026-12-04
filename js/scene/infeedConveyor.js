@@ -84,7 +84,7 @@ export class InfeedConveyorView {
     }
 
     // Cữ chặn (stopper) ngay sau mép trước thân khi dừng tại P1.
-    g.add(box(0.01, 0.035, 0.10, std('#d0463b', { metalness: 0.3 }), INFEED.stopperX, WORK_Y + 0.0175, zc, 'infeed:stopper'));
+    g.add(box(INFEED.stopperThickness, 0.035, 0.10, std('#d0463b', { metalness: 0.3 }), INFEED.stopperX, WORK_Y + 0.0175, zc, 'infeed:stopper'));
     g.add(box(0.04, 0.02, 0.02, frameMat, INFEED.stopperX + 0.02, WORK_Y + 0.01, zc + 0.065, 'infeed:stopperCylinder'));
 
     this._buildSensor();
@@ -112,6 +112,7 @@ export class InfeedConveyorView {
     this.beam = new THREE.Mesh(beamGeo, this.beamMat);
     this.beam.position.set(x, y, INFEED.z);
     this.beam.name = 'infeed:beam';
+    this.beam.userData.hideInVision = true;   // tia quang minh hoạ, không nhìn thấy bằng camera
     g.add(this.beam);
   }
 
@@ -144,6 +145,7 @@ export class InfeedConveyorView {
     cone.position.set(lensX, WORK_Y + coneH / 2, INFEED.z);
     cone.visible = false;
     cone.name = 'infeed:camera:cone';
+    cone.userData.hideInVision = true;   // chùm sáng minh hoạ không có trong ảnh camera
     this.cone = cone;
     g.add(cone);
   }

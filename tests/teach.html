@@ -521,12 +521,13 @@
       const { sim, p, t, store } = teach('R1');
       const before = factorySnapshot(sim);
       const own = okR(t.exportJbi('R1')).text;
-      const p012 = sim.yrcs.R1.positions.get('P012');
+      // R1 gắp ở điểm động P092 (Task 21; trước đó là P012 — cùng toạ độ nhà máy)
+      const p012 = sim.yrcs.R1.positions.get('P092');
       const edited = own.replace(`${p012.x.toFixed(3)},${p012.y.toFixed(3)},${p012.z.toFixed(3)}`,
         `${p012.x.toFixed(3)},${p012.y.toFixed(3)},${(p012.z + 5).toFixed(3)}`);
       assertTrue(edited !== own);
       const r = okR(t.importJbi(edited));
-      const to = r.renamed.get('P012');
+      const to = r.renamed.get('P092');
       assertTrue(/^P1\d\d$/.test(to), to);
       assertNear(store.point('R1', to).z, p012.z + 5, 0.001);
       assertTrue(store.job('R1', r.name).includes(`MOVL ${to} V=150.0`));

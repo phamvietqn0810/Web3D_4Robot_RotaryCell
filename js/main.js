@@ -1,7 +1,7 @@
 // Điểm khởi động: nối các lớp lại với nhau + vòng lặp. KHÔNG chứa logic nghiệp vụ.
 //   Model (control/Sim: PLC + 4 YRC + cellModel + mâm + băng tải + UDP mock)  ──đọc──►  View (scene/, robots/)  +  UI (ui/)
 import * as THREE from 'three';
-import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS, TEACH, DEPLOY } from './config.js';
+import { validateLayout, WORK_Y, SIM, CAMERA_PRESETS, TEACH, DEPLOY, VISION, INFEED, PRODUCT } from './config.js';
 import { FixedStepper } from './utils/fixedStepper.js';
 import { FpsMeter } from './utils/fpsMeter.js';
 import { SceneManager } from './scene/sceneManager.js';
@@ -30,10 +30,14 @@ import { TabSource } from './ui/tabSource.js';
 import { Hud, showErrorOverlay } from './ui/hud.js';
 import { Pendant } from './ui/pendant/pendant.js';
 import { PanelToggle } from './ui/panelToggle.js';
+import { VisionCamera } from './scene/visionCamera.js';
+import { VisionMonitor } from './ui/visionMonitor.js';
 
 const params = new URLSearchParams(window.location.search);
 const DEBUG = params.has('debug') && params.get('debug') !== '0';
 const SEED = params.has('seed') ? Number(params.get('seed')) : undefined;
+const POSE = params.get('pose') !== '0';   // tư thế ngẫu nhiên của thân trên băng: bật mặc định (CLAUDE.md §4.10)
+const C_BODY_HALF = PRODUCT.body.w / 2;    // m — nửa cạnh thân (để biết thân có chạm vùng nhìn của camera không)
 const UI_PERIOD = 0.1; // s — DOM cập nhật tối đa 10 Hz
 
 window.addEventListener('error', (e) => showErrorOverlay(e.error || new Error(e.message)));
@@ -53,7 +57,7 @@ function boot() {
   const viewport = document.getElementById('viewport');
 
   // ── Model ──
-  const sim = new Sim({ seed: SEED, storage: teachStorage });
+  const sim = new Sim({ seed: SEED, storage: teachStorage, randomPose: POSE });
 
   // ── Cảnh 3D (View) ──
   const sm = new SceneManager(canvas, viewport);
@@ -89,6 +93,36 @@ function boot() {
 
   const rig = new CameraRig(sm.camera, sm.controls);
   rig.bindHotkeys();
+
+  // Camera thị giác P1: chụp khi Model báo DO_08 (`visionTrigger`), dựng ảnh sau khi view đã đồng bộ (xem vòng lặp).
+  zones.group.userData.hideInVision = true;
+  axes.userData.hideInVision = true;
+  const visionCam = new VisionCamera(sm.renderer, sm.scene);
+  sim.model.events.on('visionTrigger', (e) => visionCam.request(e));
+  // Thị giác (Task 21): ảnh nền = băng trống, chụp ngay lúc khởi động (chưa có thân nào); từ đó PLC dùng kết quả ẢNH
+  // (chế độ 'image') thay cho chế độ 'oracle' của headless.
+  const captureBackground = () => {
+    const st = sim.idleStatus();
+    if (!st.ok) return { ok: false, msg: `Chỉ chụp nền khi ô rảnh — ${st.reason}` };
+    const half = VISION.FOV / 2 + C_BODY_HALF;
+    if (sim.model.beltBodies().some((b) => Math.abs(b.x - INFEED.camera.lensX) < half)) {
+      return { ok: false, msg: 'Còn thân trong vùng nhìn của camera — dọn băng tải trước' };
+    }
+    visionCam.capture({ background: true });
+    sim.vision.cv.setBackground(visionCam.shot);
+    return { ok: true, msg: 'Đã chụp ảnh nền mới' };
+  };
+  visionCam.capture({ background: true });
+  sim.vision.cv.setBackground(visionCam.shot);
+  visionCam.shot.count = 0;
+  sim.vision.imageMode = true;
+  const benchShot = () => {
+    const st = sim.idleStatus();
+    if (!st.ok) return { ok: false, msg: `Chỉ chụp thử khi ô rảnh — ${st.reason}` };
+    sim.setup.visionBench();
+    return { ok: true, msg: 'Đã đặt thân tư thế ngẫu nhiên tại P1 và chụp' };
+  };
+  const visionMonitor = new VisionMonitor(viewport, { sim, captureBackground, bench: benchShot });
 
   // ── Vòng lặp mô phỏng ──
   const stepper = new FixedStepper();
@@ -145,6 +179,11 @@ function boot() {
     if (jobKeys[key]) { sim.manual.run(jobKeys[key]); return; }
     switch (key) {
       case 'g': sim.manual.runAll(); break;
+      case 'v': {   // bàn thử thị giác: thân tư thế ngẫu nhiên tại P1 + chụp ảnh
+        visionMonitor.setVisible(true);
+        visionMonitor._say(benchShot());
+        break;
+      }
       case ' ': e.preventDefault(); sim.io.pulse(sim.plc.running ? 'DI_01' : 'DI_00'); break;   // Space = START / STOP
       case 'x': sim.io.pulse('DI_01'); break;
       case 'e': controlBar.toggleEstop(); break;
@@ -169,6 +208,7 @@ function boot() {
   const updateUi = () => {
     hud.update({ fps: fpsMeter.fps, speed: stepper.speed, tableText: tableText(), camLabel: camLabel(), sim });
     controlBar.update();
+    visionMonitor.update();
     tabs.update({ fps: fpsMeter.fps });
     sim.preview.refresh(pendant.previewFocus());
     pendant.update();
@@ -190,7 +230,7 @@ function boot() {
         ...robotCell.describe(),
         `UDP ${['R1', 'R2', 'R3', 'R4'].map((id) => `${id}:${sim.udp.links[id].state[0]} tx${sim.udp.links[id].tx}/rx${sim.udp.links[id].rx}`).join(' ')}`,
         'Phím: 1-6 camera · Space START · X STOP · E E-STOP · C RESET · A AUTO DEMO · Z vùng · D bảng · -/= tốc độ · H trợ giúp',
-        'Chạy tay (khi IDLE): R/T/Y/U = job R1/R2/R3/R4 · G = cả 4 · Shift+1…4 = đặt sẵn vật tại S1…S4',
+        'Chạy tay (khi IDLE): R/T/Y/U = job R1/R2/R3/R4 · G = cả 4 · Shift+1…4 = đặt sẵn vật tại S1…S4 · V = thử thị giác (thân xoay ngẫu nhiên tại P1)',
       ],
     });
   };
@@ -213,6 +253,8 @@ function boot() {
       pathView.sync(sim.preview);
       products.sync();
       infeedView.update(sim.infeed);
+      const shot = visionCam.update();                   // sau khi mesh đã khớp model
+      if (shot) sim.vision.deliver(shot, shot.id);       // ảnh → xử lý → kết quả cho PLC (và cho Vision Monitor)
       outfeedView.update(sim.outfeed);
       fixtures.tower.set({ green: !!sim.io.get('DO_04'), yellow: !!sim.io.get('DO_05'), red: !!sim.io.get('DO_06') });
       rig.update(dt);
@@ -240,7 +282,7 @@ function boot() {
   if (DEBUG) {
     window.__cell = {
       sim, sm, floorDeck, table, zones, rig, stepper, simStep, fixtures, products, infeedView, outfeedView, robotCell,
-      controlBar, cameraBar, tabs, hud, highlight, pendant, panelToggle, ghosts, pathView,
+      controlBar, cameraBar, tabs, hud, highlight, pendant, panelToggle, ghosts, pathView, visionCam, visionMonitor,
     };
   }
 }

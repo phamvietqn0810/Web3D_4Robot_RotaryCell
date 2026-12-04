@@ -162,8 +162,9 @@ export const INFEED = deepFreeze({
   xMin: -1.95, xMax: -0.92, z: 0, width: 0.14,
   spawnX: -1.85,
   p1: { x: -1.00, z: 0 },            // điểm gắp R1 (tâm thân khi dừng)
-  stopperX: -0.95,
-  sensorX: -0.97,                    // tia quang DI_11 — bắt mép trước thân
+  stopperX: -0.95,                   // tâm cữ chặn
+  stopperThickness: 0.01,            // bề dày cữ chặn (dọc băng) ⇒ mặt tựa của cữ ở stopperX − thickness/2
+  sensorX: -0.97,                   // tia quang DI_11 — bắt mép trước thân
   sensorZOffset: 0.09,
   camera: { lensX: -1.00, lensY: 1.25, lensZ: 0, postZ: 0.30 },
 });
@@ -194,6 +195,73 @@ export const PRODUCT = deepFreeze({
   lid: { w: 0.060, d: 0.060, h: 0.006 },
   assembledH: 0.036,
   carton: { outer: 0.170, height: 0.050, inner: 0.150, floor: 0.004 },
+});
+
+/**
+ * Thị giác máy tại P1 (Task 19–21). Camera trực giao nhìn thẳng xuống từ ống kính `INFEED.camera`;
+ * ảnh: Bắc ở trên, Đông ở phải (u → +X_robot, v → −Y_robot). Mọi độ dài `_mm`, góc `_deg` (CCW nhìn từ trên).
+ */
+export const VISION = deepFreeze({
+  RES: 256,                 // px — ảnh vuông RES × RES (WebGLRenderTarget)
+  FOV: 0.20,                // m — cạnh vùng nhìn ⇒ 0.78125 mm/px; bao trọn băng rộng 0.14 và thân xoay 45°
+  CAM_DROP: 0.02,           // m — đặt camera trực giao thấp hơn ống kính để không chụp phải thân camera
+  NEAR: 0.01,               // m — mặt phẳng cắt gần
+  FAR: 0.60,                // m — mặt phẳng cắt xa (qua mặt băng 0.43 m)
+  RANDOM_POSE: false,       // true: thân sinh ra với tư thế ngẫu nhiên (Task 21 bật cùng bù góc cho R1)
+  POSE: { DX_MM: 12, DZ_MM: 25, THETA_DEG: 45 },   // độ lệch tối đa so với tư thế danh định (±)
+  STOPPER_CLEARANCE_MM: 1,  // góc thân đã xoay phải cách cữ chặn ≥ mức này
+  EDGE_CLEARANCE_MM: 2,     // … và cách thanh dẫn bên của băng ≥ mức này
+  CAL_TOL_MM: 0.5,          // sai số cho phép của hiệu chuẩn pixel → Base Frame
+  TEXTURE_PX: 128,          // px — cạnh texture mặt trên (đáy lòng) của thân
+  FLOOR_OK: '#8a94a0',      // màu đáy lòng thân OK
+  FLOOR_SHADE: 8,           // ± mức sáng/tối tự nhiên của thân OK (0–255) — chênh nhẹ giữa các thân
+  // Tem (nhãn) dán trên đáy lòng: hình chữ nhật KHÔNG đối xứng quay — dấu hiệu định hướng 360° (thân vuông có mô-men đối xứng).
+  TEM: {
+    w_mm: 30, h_mm: 12,     // kích thước tem
+    y_mm: 12,               // tâm tem lệch về phía +y thân (hướng "trước" của thân)
+    color: '#ffffff', ink: '#1a1f26',
+    // Mực in: [x0, y0, rộng, cao] (mm) trong khung tem (gốc = tâm tem, +x dọc cạnh dài, +y lên). Khối đặc ở đầu −x
+    // (mã vạch) phá đối xứng 180° của tem; cũng là mẫu cho bộ phân loại (Task 20).
+    inkRects_mm: [[-13, -4, 5, 8], [-6, 1.5, 15, 1.6], [-6, -2, 11, 1.6]],
+    tol_mm: 1.0, tolRot_deg: 1.5,   // dán lệch trong dung sai vẫn là OK
+  },
+  // Kế hoạch gắp / đặt của R1 theo kết quả ảnh (Task 21, CLAUDE.md §6.4.1).
+  PICK: {
+    J4_MARGIN_DEG: 15,      // giữ J4 dự đoán cách giới hạn ±200° ít nhất mức này khi chọn yaw gắp
+    FOLD_DEG: 90,           // thân vuông đối xứng 90°: gắp ở θ − k·90° (k ∈ {0, ±1}) nếu θ làm J4 quá sát giới hạn
+    MAX_TRIES: 3,           // không thấy thân trong ảnh: chụp lại tối đa số lần này rồi dọn thân + báo động nhẹ
+    J4_TRACK_TOL_DEG: 30,   // J4 theo IK phải bám dự đoán liên tục (không nhảy sang nghiệm tương đương cách 360°) trong mức này
+  },
+  // Xử lý ảnh 2D (Task 20): trừ nền → blob → Image Moments → cắt ROI thẳng.
+  CV: {
+    FG_DELTA: 60,           // tiền cảnh = sáng hơn ảnh nền ≥ mức này (tổng 3 kênh, 0–765); bóng đổ (tối hơn nền) tự bị loại
+    // … và đủ sáng tuyệt đối (tổng 3 kênh): vạch cuộn của băng tải khi băng đã chạy lệch pha so với ảnh nền có thể vượt
+    // FG_DELTA nhưng đo được tối đa 206; thân yếu sáng nhất (đáy lục) ≈ 331. Đặt sát trên 206 để không bào mòn mép thân.
+    FG_MIN_SUM: 230,
+    MIN_BLOB_PX: 1500,     // blob thân nhỏ hơn thì coi là không có thân (thân thật ≈ 5900 px)
+    WHITE_S_MAX: 0.12,      // tem trắng trong HSV: độ bão hoà ≤ …
+    WHITE_V_MIN: 0.92,      // … và độ sáng ≥ … (vết xước sáng 0.89 bị loại)
+    TEM_MIN_PX: 120,        // khối trắng nhỏ hơn thì coi là không thấy tem
+    ROI_PX: 96,             // cạnh ảnh ROI cắt thẳng quanh thân (96 px ≈ 75 mm, thân 60 mm ≈ 77 px)
+  },
+  // Bộ phân loại lỗi (Task 20), làm việc trên ROI đã xoay thẳng (khung thân; tem danh định ở +y).
+  CLASSIFY: {
+    FLOOR_MARGIN_MM: 2.5,                          // bỏ dải sát thành lòng khi xét màu / vết xước
+    TEM_PAD_MM: 2.5,                               // nới vùng tem khi loại khỏi vùng xét xước
+    TEM_SHIFT_MM: 2.6, TEM_ROT_DEG: 4.0,           // tem lệch hơn mức này ⇒ NG_MISALIGN (OK tối đa 1.4 mm / 1.5°, NG tối thiểu 4.5 mm / 6°)
+    COLOR_S_MIN: 0.28, COLOR_HUE_DEG: 25,          // màu đáy: bão hoà ≥ … và lệch tông ≥ … so với màu OK ⇒ NG_COLOR (OK có S ≈ 0.14)
+    SCRATCH_DELTA_L: 45, SCRATCH_MIN_PX: 14,       // pixel lệch độ sáng ≥ … so với trung vị đáy; ≥ … pixel ⇒ NG_SCRATCH
+    CLASSES: ['OK', 'NG_SCRATCH', 'NG_MISALIGN', 'NG_COLOR'],   // thứ tự đầu ra của mô hình ONNX
+    ONNX_INPUT_PX: 64,                             // ONNX nhận ảnh cắt giữa ROI cạnh này, NCHW float32 [0, 1]
+  },
+  // Ba loại lỗi nhìn thấy được trên thân NG (chọn đều nhau):
+  DEFECT: {
+    KINDS: ['scratch', 'label', 'color'],
+    // vết xước; `minVisible_mm`: tổng chiều dài nhìn thấy được (ngoài chỗ tem che) tối thiểu của thân NG kiểu xước
+    SCRATCH: { count: [1, 3], width_mm: [1.4, 2.2], len_mm: [14, 36], minVisible_mm: 12, ink: '#1b1f25', glint: '#d6dce4' },
+    LABEL: { shift_mm: [4.5, 8], rot_deg: [6, 15] },                                                          // tem dán lệch
+    COLOR_FLOORS: ['#b9742c', '#4f9a62', '#8e4f9a'],                                                           // đáy sai màu
+  },
 });
 
 /** Z_BF (mm) của TCP tại từng thao tác, đo từ mặt phẳng làm việc. */

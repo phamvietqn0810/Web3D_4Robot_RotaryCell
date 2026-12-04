@@ -3,10 +3,14 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
-  PRODUCT, PALETTE, WORK_Y, INFEED, OUTFEED, FIXTURES, CARTON_SLOT_OFFSETS,
+  PRODUCT, PALETTE, WORK_Y, OUTFEED, FIXTURES, CARTON_SLOT_OFFSETS,
 } from '../config.js';
 import { OWNER, BIN_CAPACITY } from '../control/cellModel.js';
 import { holdDrop } from '../control/toolModel.js';
+import { beltPose } from '../vision/poseModel.js';
+import { createBodyDecal, syncBodyDecal } from './bodyTexture.js';
+
+const T_POSE = { x: 0, z: 0, yaw: 0 };
 
 // ───────────── Pool ─────────────
 export class Pool {
@@ -108,8 +112,12 @@ export function createBodyView() {
   const tag = new THREE.Mesh(s.tagGeo, s.tagMat);
   tag.name = 'ngTag';
   tag.visible = false;
+  tag.userData.hideInVision = true;          // nhãn đỏ là kết quả SAU khi chấm, không có mặt khi camera chụp
   g.add(tag);
   g.userData.tag = tag;
+  const decal = createBodyDecal();           // tem + lỗi vẽ từ `p.look` (vết xước, tem lệch, sai màu)
+  g.add(decal.mesh);
+  g.userData.decal = decal;
   return g;
 }
 
@@ -209,8 +217,9 @@ export class ProductViews {
     switch (o.kind) {
       case OWNER.ON_BELT:
         this._parent(v, this.root);
-        v.position.set(p.x, WORK_Y, INFEED.z);
-        v.rotation.set(0, 0, 0);
+        beltPose(p, T_POSE);                                    // vị trí danh định + độ lệch đặt vật + góc xoay
+        v.position.set(T_POSE.x, WORK_Y, T_POSE.z);
+        v.rotation.set(0, T_POSE.yaw, 0);
         break;
       case OWNER.IN_MAGAZINE:
         this._parent(v, this.root);
@@ -248,7 +257,7 @@ export class ProductViews {
         if (!a) break;
         this._parent(v, a);
         v.position.set(0, -holdDrop(p), 0);   // đáy vật cách TCP đúng holdDrop ⇒ vật đi theo tool, không dùng toạ độ trôi
-        v.rotation.set(0, 0, 0);
+        v.rotation.set(0, p.gripYaw || 0, 0); // thân gắp lệch yaw (thị giác) vẫn giữ nguyên hướng so với đầu hút
         break;
       }
       case OWNER.ON_BODY: {
@@ -262,7 +271,10 @@ export class ProductViews {
       default:
         break;
     }
-    if (p.kind === 'body') v.userData.tag.visible = p.inspected && p.isNG;
+    if (p.kind === 'body') {
+      v.userData.tag.visible = p.inspected && p.isNG;
+      syncBodyDecal(v.userData.decal, p.look);
+    }
   }
 
   /** Gọi mỗi khung sau khi mô phỏng chạy. */

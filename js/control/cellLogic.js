@@ -2,8 +2,10 @@
 // ô thùng, mặt thân) để SNAP vật khi thả bằng toạ độ CHUẨN của receptacle, không dùng toạ độ TCP đang trôi
 // (CLAUDE.md §5.8). Toạ độ vật = tâm ĐÁY vật. Mọi toạ độ là thế giới Three (m).
 import { TABLE, WORK_Y, INFEED, FIXTURES, OUTFEED, PRODUCT, TOOLING, CARTON_SLOT_OFFSETS } from '../config.js';
-import { OWNER } from './cellModel.js';
+import { OWNER, verdictNG } from './cellModel.js';
+import { beltPose } from '../vision/poseModel.js';
 
+const D_POSE = { x: 0, z: 0, yaw: 0 };
 const D_ORIGIN = { x: 0, y: 0, z: 0 };
 const D_SUPPORT = { x: 0, y: 0, z: 0 };
 
@@ -21,7 +23,7 @@ export class CellLogic {
   productOrigin(p, out = {}) {
     const o = p.owner;
     switch (o.kind) {
-      case OWNER.ON_BELT: out.x = p.x; out.y = WORK_Y; out.z = INFEED.z; return out;
+      case OWNER.ON_BELT: { const b = beltPose(p, D_POSE); out.x = b.x; out.y = WORK_Y; out.z = b.z; return out; }   // tâm thân gồm cả độ lệch đặt vật
       case OWNER.IN_MAGAZINE: out.x = FIXTURES.lidMagazine.x; out.y = WORK_Y; out.z = FIXTURES.lidMagazine.z; return out;
       case OWNER.IN_NEST: return this.table.nestWorld(o.nest, out);
       case OWNER.ON_BODY: {
@@ -75,7 +77,7 @@ export class CellLogic {
     };
 
     if (p.kind === 'body') {
-      if (!p.isNG) {
+      if (!verdictNG(p)) {
         for (let j = 0; j < TABLE.stationsCount; j++) {
           if (this.model.nestBody(j)) continue;
           const s = this.table.nestWorld(j, D_SUPPORT);
@@ -85,7 +87,7 @@ export class CellLogic {
         const b = FIXTURES.bin;
         consider('bin', {}, b.x, WORK_Y, b.z, WORK_Y - R, WORK_Y + b.height + TOOLING.binDropMargin);
       }
-      if (p.lidId && !p.isNG) {
+      if (p.lidId && !verdictNG(p)) {
         const cy = WORK_Y + PRODUCT.carton.floor;
         for (const c of this.model.cartons.values()) {
           if (Math.abs(c.x - OUTFEED.c4.x) > R) continue;           // chỉ thùng đang đứng tại C4

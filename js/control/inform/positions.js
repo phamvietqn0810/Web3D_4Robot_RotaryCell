@@ -36,7 +36,49 @@ export function buildPositions(robotId) {
       add(base + k, `${p.id} ${label}`, bf.x_mm, bf.y_mm, z, rz);
     });
   });
+  if (robotId === 'R1') addVisionPoints(map);
   return map;
+}
+
+/**
+ * Điểm động của thị giác (chỉ R1, CLAUDE.md §6.4.1): P090-092 = gắp tại P1 (trên / tiếp cận / gắp),
+ * P093-095 = đặt tại Ô1. Mặc định là bản sao P010-012 / P020-022; chỉ PLC ghi (`applyVisionPlan`).
+ */
+export const VISION_POINTS = Object.freeze({
+  pick: Object.freeze({ ids: ['P090', 'P091', 'P092'], from: ['P010', 'P011', 'P012'] }),
+  place: Object.freeze({ ids: ['P093', 'P094', 'P095'], from: ['P020', 'P021', 'P022'] }),
+});
+
+const VISION_LABEL = ['trên', 'tiếp cận', 'làm việc'];
+
+function addVisionPoints(map) {
+  for (const [kind, label] of [['pick', 'VISION gắp'], ['place', 'VISION đặt']]) {
+    VISION_POINTS[kind].ids.forEach((id, i) => {
+      const f = map.get(VISION_POINTS[kind].from[i]);
+      map.set(id, { id, name: `${label} ${VISION_LABEL[i]}`, x: f.x, y: f.y, z: f.z, rz: f.rz });
+    });
+  }
+}
+
+/**
+ * Ghi kế hoạch gắp của thị giác vào các điểm động; `plan = null` ⇒ trả về giá trị nhà máy.
+ * @param {Map<string,object>} map bảng vị trí của R1
+ * @param {{x_mm:number,y_mm:number,rzPick_deg:number,rzPlace_deg:number}|null} plan
+ * @returns {boolean} true nếu có điểm đổi giá trị
+ */
+export function applyVisionPlan(map, plan) {
+  let changed = false;
+  for (const kind of ['pick', 'place']) {
+    VISION_POINTS[kind].ids.forEach((id, i) => {
+      const f = map.get(VISION_POINTS[kind].from[i]);
+      const d = map.get(id);
+      const x = plan && kind === 'pick' ? plan.x_mm : f.x;
+      const y = plan && kind === 'pick' ? plan.y_mm : f.y;
+      const rz = plan ? (kind === 'pick' ? plan.rzPick_deg : plan.rzPlace_deg) : f.rz;
+      if (d.x !== x || d.y !== y || d.rz !== rz) { d.x = x; d.y = y; d.rz = rz; changed = true; }
+    });
+  }
+  return changed;
 }
 
 /** Pose đích (BF, m, rad) cho quỹ đạo từ một vị trí P###. */

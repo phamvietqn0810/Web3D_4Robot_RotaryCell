@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Task 21 — PLC + thị giác + R1 gắp bù tư thế (visionCell)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #info { color: #ffb020; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 21 — DO_08 → ảnh → kết luận → R1 gắp bù tư thế → nắn thẳng vào Ô1 · thùng phế · bỏ sót / loại nhầm</h3>
+  <pre id="info"></pre>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { DEG } from '../js/utils/math.js';
+    import { Sim } from '../js/control/sim.js';
+    import { OWNER, verdictNG } from '../js/control/cellModel.js';
+    import { wrapDeg } from '../js/vision/calibration.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { InfeedConveyorView } from '../js/scene/infeedConveyor.js';
+    import { RotaryTable } from '../js/scene/rotaryTable.js';
+    import { Fixtures } from '../js/scene/fixtures.js';
+    import { RobotCell } from '../js/robots/robotCell.js';
+    import { ProductViews } from '../js/scene/products.js';
+    import { addLights } from '../js/scene/lights.js';
+    import { VisionCamera } from '../js/scene/visionCamera.js';
+    import { computeCounters } from '../js/ui/tabOverview.js';
+
+    const { INFEED, SIM_DT, VISION: V } = C;
+    const J4_LIM = C.ROBOTS.R1.limits.max[3];
+    const info = [];
+    const say = (s) => { info.push(s); document.getElementById('info').textContent = info.join('\n'); };
+
+    /** Theo dõi R1: các lần thả, yaw thân lúc thả, khoảng J4 và bước nhảy J4 lớn nhất. */
+    function watchR1(sim) {
+      const y = sim.yrcs.R1;
+      const w = { releases: [], j4Min: 1e9, j4Max: -1e9, maxJump: 0, lastHeld: null, prevJ4: y.q[3] / DEG };
+      y.tool.events.on('released', (e) => w.releases.push({ id: e.id, kind: e.rec.kind, dist: e.rec.dist, yaw: w.lastHeld ? w.lastHeld.yaw : null }));
+      w.tick = () => {
+        const j4 = y.q[3] / DEG;
+        w.j4Min = Math.min(w.j4Min, j4); w.j4Max = Math.max(w.j4Max, j4);
+        w.maxJump = Math.max(w.maxJump, Math.abs(j4 - w.prevJ4)); w.prevJ4 = j4;
+        const h = y.tool.held;
+        w.lastHeld = h ? { id: h.id, yaw: wrapDeg((y.tool.yawFn() + h.gripYaw) / DEG) } : null;
+      };
+      return w;
+    }
+
+    /** Một thân ở P1 với tư thế cho trước, chạy tới khi R1 thả nó; trả mọi số liệu. */
+    function runOne({ pose, ng = false }) {
+      const sim = new Sim({ seed: 42, autoSpawn: false, randomPose: true });
+      const b = sim.model.spawnBody(INFEED.p1.x, { pose });
+      sim.model.setNG(b, ng);
+      const w = watchR1(sim);
+      sim.io.pulse('DI_00');
+      for (let i = 0; i < Math.round(60 / SIM_DT); i++) {
+        sim.step(SIM_DT);
+        w.tick();
+        if (w.releases.length && sim.yrcs.R1.isHome() && sim.plc.phase === 'SETUP') break;
+      }
+      return { sim, b, w, rel: w.releases[0] || null };
+    }
+
+    // ───────────── Headless (chế độ oracle): robot và PLC ─────────────
+    section('R1 gắp bù mọi tư thế (oracle, headless)');
+
+    test('quét θ ∈ [−45°, +45°] (bước 5°) × 3 vị trí lệch: thân OK vào nest ≤ 1 mm, thẳng ≤ 1°, J4 trong ±200° và không nhảy', () => {
+      const spots = [[0, 0], [-12, -25], [1.5, 25]];
+      let worstDist = 0; let worstYaw = 0; let j4Lo = 1e9; let j4Hi = -1e9; let maxJump = 0; const folds = new Set();
+      for (let th = -45; th <= 45; th += 5) {
+        for (const [dx, dz] of spots) {
+          const { sim, b, w, rel } = runOne({ pose: { dx_mm: dx, dz_mm: dz, theta_deg: th } });
+          const tag = `θ=${th} dx=${dx} dz=${dz}`;
+          assertTrue(rel, `${tag}: R1 không thả được thân`);
+          assertEq(rel.kind, 'nest', `${tag}: phải vào nest`);
+          assertEq(b.owner.kind, OWNER.IN_NEST, `${tag}: owner`);
+          assertTrue(rel.dist <= 0.001, `${tag}: TCP–đích ${(rel.dist * 1000).toFixed(3)} mm > 1 mm`);
+          assertTrue(Math.abs(rel.yaw) <= 1.0, `${tag}: thân lệch ${rel.yaw.toFixed(2)}° lúc thả`);
+          assertEq(sim.zoneGuard.count, 0, `${tag}: vi phạm vùng`); assertEq(sim.plc.alarm, null, `${tag}: báo động`);
+          assertTrue(!sim.yrcs.R1.fault, `${tag}: robot lỗi ${sim.yrcs.R1.fault}`);
+          assertEq(sim.model.validate().length, 0, `${tag}: model không nhất quán`);
+          worstDist = Math.max(worstDist, rel.dist); worstYaw = Math.max(worstYaw, Math.abs(rel.yaw));
+          j4Lo = Math.min(j4Lo, w.j4Min); j4Hi = Math.max(j4Hi, w.j4Max); maxJump = Math.max(maxJump, w.maxJump);
+          const pl = b.verdict.plan;
+          folds.add(pl.k);
+          // k phụ thuộc cả vị trí lệch (J4 theo IK): θ ≤ 0 luôn k = 0, θ ≥ 25° luôn k = 1, giữa hai mốc thì tuỳ J4 dự đoán ≤ 185°
+          assertTrue(th <= 0 ? pl.k === 0 : th >= 25 ? pl.k === 1 : true, `${tag}: k gập = ${pl.k}`);
+          assertTrue(pl.j4Pick_deg <= J4_LIM / DEG - V.PICK.J4_MARGIN_DEG + 1e-6 && pl.j4Pick_deg >= -J4_LIM / DEG + V.PICK.J4_MARGIN_DEG, `${tag}: J4 dự đoán ${pl.j4Pick_deg}`);
+        }
+      }
+      window.__v21 = { worstDist, worstYaw, j4Lo, j4Hi, maxJump, folds: [...folds] };
+      assertTrue(j4Hi < J4_LIM / DEG - 10 && j4Lo > -J4_LIM / DEG + 10, `J4 [${j4Lo.toFixed(1)}, ${j4Hi.toFixed(1)}] sát giới hạn ±200°`);
+      // tốc độ J4 tối đa 720°/s ⇒ 6°/bước 1/120 s; nhảy sang nghiệm tương đương sẽ là ~360° — nên 6° vẫn đủ phân biệt
+      assertTrue(maxJump <= C.ROBOTS.R1.maxSpeed[3] * SIM_DT + 1e-6, `J4 nhảy ${maxJump.toFixed(2)}°/bước (vượt tốc độ khớp)`);
+      assertTrue(folds.has(0) && folds.has(1), 'phải dùng cả k = 0 và k = 1');
+    });
+
+    test('thân kết luận NG ở mọi tư thế: gắp được, vào thùng phế, không vi phạm vùng Z1 và J4 trong giới hạn', () => {
+      for (const th of [-45, -20, 0, 13, 14, 30, 45]) {
+        const { sim, b, w, rel } = runOne({ pose: { dx_mm: -3, dz_mm: 10, theta_deg: th }, ng: true });
+        assertTrue(rel, `θ=${th}: R1 không thả được thân NG`);
+        assertEq(rel.kind, 'bin', `θ=${th}: NG phải vào thùng phế`);
+        assertEq(sim.zoneGuard.count, 0, `θ=${th}: vi phạm vùng`); assertEq(sim.plc.alarm, null);
+        assertTrue(w.j4Max < J4_LIM / DEG - 5 && w.j4Min > -J4_LIM / DEG + 5, `θ=${th}: J4 [${w.j4Min.toFixed(1)}, ${w.j4Max.toFixed(1)}]`);
+        assertTrue(b.verdict.ng && b.isNG, 'kết luận NG');
+      }
+    });
+
+    test('điểm động P090–P095 chỉ đổi trong chu kỳ có kết quả ảnh và trả về điểm nhà máy sau mỗi chu kỳ', () => {
+      const sim = new Sim({ seed: 42, autoSpawn: false, randomPose: true });
+      const pos = sim.yrcs.R1.positions;
+      const fac = (id) => ({ ...pos.get(id) });
+      const home = { p092: fac('P092'), p012: fac('P012'), p095: fac('P095'), p022: fac('P022') };
+      assertEq(JSON.stringify([home.p092.x, home.p092.y, home.p092.rz]), JSON.stringify([home.p012.x, home.p012.y, home.p012.rz]), 'mặc định P092 = P012');
+      sim.model.spawnBody(INFEED.p1.x, { pose: { dx_mm: 6, dz_mm: -10, theta_deg: 30 } });
+      sim.io.pulse('DI_00');
+      let changed = false;
+      for (let i = 0; i < Math.round(30 / SIM_DT) && !changed; i++) {
+        sim.step(SIM_DT);
+        const d = pos.get('P092');
+        if (Math.abs(d.x - home.p012.x) > 1 || Math.abs(d.rz - home.p012.rz) > 1) changed = true;
+      }
+      assertTrue(changed, 'P092 phải đổi theo kết quả ảnh');
+      assertEq(pos.get('P012').x, home.p012.x, 'điểm nhà máy P012 phải nguyên vẹn');
+      for (let i = 0; i < Math.round(30 / SIM_DT); i++) sim.step(SIM_DT);
+      assertTrue(sim.plc.cycles >= 1, 'đủ một chu kỳ');
+      sim.io.pulse('DI_01'); sim.run(15);
+      const after = pos.get('P092');
+      assertNear(after.x, home.p012.x, 1e-9, 'về điểm nhà máy sau chu kỳ'); assertNear(after.rz, home.p012.rz, 1e-9, 'rz về nhà máy');
+    });
+
+    test('quét mã: PLC / workFlags không đọc cờ sự thật isNG (chỉ kết luận của camera qua verdictNG)', async () => {
+      const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+      for (const f of ['control/plc.js', 'control/workFlags.js', 'control/cellLogic.js', 'control/interlocks.js']) {
+        const src = strip(await (await fetch(`../js/${f}`)).text());
+        assertTrue(!/\bisNG\b/.test(src), `${f} còn đọc isNG`);
+      }
+    });
+
+    test('camera nhận nhầm không làm kẹt PLC: NG thật bị kết luận OK (bỏ sót) đi tiếp; OK thật bị kết luận NG (loại nhầm) vào thùng phế; cả hai được đếm', () => {
+      const sim = new Sim({ seed: 11, ngRate: 0.5, randomPose: true });
+      const real = sim.vision.take.bind(sim.vision);
+      sim.vision.take = (body) => { const r = real(body); return r && r.found ? { ...r, ng: !r.ng, code: r.ng ? 'OK' : 'NG_COLOR' } : r; };   // luôn sai
+      sim.demo.setEnabled(true);
+      sim.run(400);
+      const vs = sim.model.visionStats;
+      assertTrue(vs.escapes >= 3 && vs.falseRejects >= 3, `đếm sai: ${JSON.stringify(vs)}`);
+      assertEq(vs.correct, 0, 'camera luôn sai ⇒ không có kết luận đúng');
+      assertEq(sim.plc.alarm, null, 'báo động'); assertEq(sim.zoneGuard.count, 0, 'vi phạm vùng');
+      assertTrue(sim.plc.cycles >= 20, `PLC kẹt: chỉ ${sim.plc.cycles} chu kỳ`);
+      assertEq(sim.model.validate().length, 0, 'model nhất quán');
+      let escapedInNest = 0;
+      for (const p of sim.model.products.values()) if (p.kind === 'body' && p.isNG && p.owner.kind === OWNER.IN_NEST) escapedInNest++;
+      const c = computeCounters(sim.model, sim.plc);
+      assertEq(c.total, c.ok + c.ng + c.wip, 'bảo toàn vật'); assertTrue(escapedInNest >= 0, '');
+    });
+
+    test('mốc hồi quy chu kỳ: 30 phút AUTO DEMO seed 42 — tư thế bật vs tắt: năng suất không giảm quá 5 %, 0 vi phạm vùng, 0 nhận nhầm', () => {
+      const go = (randomPose) => { const s = new Sim({ seed: 42, randomPose }); s.demo.setEnabled(true); s.run(1800); return s; };
+      const on = go(true); const off = go(false);
+      const co = computeCounters(on.model, on.plc); const cf = computeCounters(off.model, off.plc);
+      window.__v21 = { ...window.__v21, cyclesOn: on.plc.cycles, cyclesOff: off.plc.cycles, okOn: co.ok, okOff: cf.ok, cartonsOn: co.cartons, cartonsOff: cf.cartons };
+      assertEq(on.zoneGuard.count, 0, 'vi phạm vùng'); assertEq(on.plc.alarm, null, 'báo động');
+      assertEq(on.model.visionStats.escapes + on.model.visionStats.falseRejects, 0, 'oracle không được nhầm');
+      assertTrue(on.plc.cycles >= off.plc.cycles * 0.95, `chu kỳ ${on.plc.cycles} < 95 % của ${off.plc.cycles}`);
+      assertEq(on.model.validate().length, 0, 'model nhất quán');
+      assertTrue(on.model.visionStats.inspected >= 150, 'ít thân được chấm');
+    });
+
+    test('100 chu kỳ AUTO DEMO với tư thế ngẫu nhiên (oracle): mọi thân OK vào nest ≤ 1 mm và thẳng ≤ 1°, NG vào thùng phế, 0 vi phạm vùng', () => {
+      const sim = new Sim({ seed: 7, randomPose: true });
+      const w = watchR1(sim);
+      sim.demo.setEnabled(true);
+      let guard = 0;
+      while (sim.plc.cycles < 100 && guard++ < Math.round(2400 / SIM_DT)) { sim.step(SIM_DT); w.tick(); }
+      assertTrue(sim.plc.cycles >= 100, `chỉ ${sim.plc.cycles} chu kỳ`);
+      const nests = w.releases.filter((r) => r.kind === 'nest'); const bins = w.releases.filter((r) => r.kind === 'bin');
+      assertTrue(nests.length >= 60 && bins.length >= 5, `nest ${nests.length}, thùng phế ${bins.length}`);
+      assertTrue(nests.every((r) => r.dist <= 0.001), 'có lần đặt > 1 mm');
+      assertTrue(nests.every((r) => Math.abs(r.yaw) <= 1.0), `có lần đặt lệch yaw > 1°: ${Math.max(...nests.map((r) => Math.abs(r.yaw)))}`);
+      assertTrue(w.j4Max < J4_LIM / DEG - 10 && w.j4Min > -J4_LIM / DEG + 10, `J4 [${w.j4Min.toFixed(1)}, ${w.j4Max.toFixed(1)}]`);
+      assertEq(sim.zoneGuard.count, 0, 'vi phạm vùng'); assertEq(sim.plc.alarm, null, 'báo động');
+      assertEq(sim.model.validate().length, 0, 'model nhất quán');
+    });
+
+    test('interlock camera: DO_08 chỉ lên khi R1 ở HOME (cánh tay không che ống kính) — 40 lần chụp trong AUTO DEMO', () => {
+      const sim = new Sim({ seed: 8, randomPose: true });
+      let n = 0; let bad = 0;
+      sim.model.events.on('visionTrigger', () => { n++; if (!sim.yrcs.R1.isHome()) bad++; });
+      sim.demo.setEnabled(true);
+      sim.run(500);
+      assertTrue(n >= 40, `chỉ ${n} lần chụp`);
+      assertEq(bad, 0, `${bad} lần chụp khi R1 chưa về HOME`);
+    });
+
+    test('công tắc tư thế: tắt ⇒ thân sinh sau đó thẳng (tư thế 0); bật ⇒ lại lệch; thân đã sinh không đổi', () => {
+      const sim = new Sim({ seed: 3, randomPose: true });
+      const a = sim.model.spawnBody();
+      sim.setRandomPose(false);
+      const b = sim.model.spawnBody();
+      sim.setRandomPose(true);
+      const c = sim.model.spawnBody();
+      assertTrue(a.pose.theta_deg !== 0 && c.pose.theta_deg !== 0, 'bật ⇒ có lệch');
+      assertEq(JSON.stringify(b.pose), JSON.stringify({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }), 'tắt ⇒ tư thế 0');
+      assertTrue(a.pose.theta_deg !== 0, 'thân cũ giữ nguyên');
+    });
+
+    test('thân "đặt sẵn" bằng tay (R / Shift+1, sandbox) luôn thẳng và R1 chạy bằng điểm nhà máy: nest ≤ 0.1 mm', () => {
+      const sim = new Sim({ seed: 5, autoSpawn: false, randomPose: true });
+      const lead = sim.model.spawnBody(INFEED.p1.x);                // sinh với tư thế ngẫu nhiên…
+      sim.setup.prepareP1(false);                                    // …nhưng "đặt sẵn" phải nắn thẳng
+      assertEq(JSON.stringify(lead.pose), JSON.stringify({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }), 'phải thẳng');
+      const w = watchR1(sim);
+      sim.setup.prepareS1();
+      assertTrue(sim.manual.run('R1'), 'chạy tay R1');
+      sim.run(25);
+      assertEq(w.releases.length, 1, 'R1 phải thả 1 lần'); assertEq(w.releases[0].kind, 'nest');
+      assertTrue(w.releases[0].dist <= 0.0001, `${(w.releases[0].dist * 1000).toFixed(3)} mm`);
+    });
+
+    // ───────────── Chế độ ảnh: WebGL → xử lý ảnh → PLC → R1 ─────────────
+    section('Chế độ ảnh: camera ảo → xử lý ảnh → PLC → R1 (WebGL)');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 64;
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    function imageCell(seed, { deliver = true } = {}) {
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(C.PALETTE.background);
+      scene.fog = new THREE.Fog(C.PALETTE.background, 7, 17);
+      addLights(scene);
+      const sim = new Sim({ seed, randomPose: true });
+      // Dựng cảnh đầy đủ như main.js — kể cả 4 robot, để cánh tay R1 che ống kính thì test thấy ngay.
+      const floorDeck = new FloorDeck();
+      scene.add(floorDeck.group);
+      const table = new RotaryTable({ model: sim.table });
+      scene.add(table.group);
+      const infeedView = new InfeedConveyorView();
+      scene.add(infeedView.group);
+      const fixtures = new Fixtures();
+      scene.add(fixtures.group);
+      const anchors = {};
+      const products = new ProductViews(sim.model, scene, { bin: fixtures.bin, table, anchors });
+      const robotCell = new RobotCell({ floorDeck, yrcs: sim.yrcs, anchors });
+      const vcam = new VisionCamera(renderer, scene);
+      sim.model.events.on('visionTrigger', (e) => vcam.request(e));
+      robotCell.sync(0);
+      products.sync();
+      vcam.capture({ background: true });
+      sim.vision.cv.setBackground(vcam.shot);
+      sim.vision.imageMode = true;
+      const frame = () => {                                  // đúng thứ tự vòng lặp của main.js
+        sim.step(SIM_DT); sim.step(SIM_DT);
+        table.sync(); robotCell.sync(2 * SIM_DT);
+        products.sync(); infeedView.update(sim.infeed);
+        const shot = vcam.update();
+        if (shot && deliver) sim.vision.deliver(shot, shot.id);
+      };
+      return { sim, frame, vcam };
+    }
+
+    test('chế độ ảnh: 30 chu kỳ AUTO DEMO tư thế ngẫu nhiên — kết luận từ pixel, R1 gắp bù, nest ≤ 1 mm / ≤ 2°, 0 nhận nhầm, 0 vi phạm', () => {
+      const { sim, frame } = imageCell(42);
+      const w = watchR1(sim);
+      sim.demo.setEnabled(true);
+      const modes = new Set(); const classifiers = new Set(); let ms = 0; let nShots = 0;
+      sim.model.events.on('visionDone', () => { const r = sim.vision.last; if (r) { modes.add(r.mode); classifiers.add(r.classifier); ms += r.ms; nShots++; } });
+      let frames = 0;
+      while (sim.plc.cycles < 30 && frames++ < 600 / (2 * SIM_DT)) { frame(); w.tick(); }
+      const vs = sim.model.visionStats;
+      window.__v21 = { ...window.__v21, imageCycles: sim.plc.cycles, vs: { ...vs }, avgMs: ms / Math.max(1, nShots), releases: w.releases.length };
+      assertTrue(sim.plc.cycles >= 30, `chỉ ${sim.plc.cycles} chu kỳ`);
+      assertEq([...modes].join(), 'image', 'phải là chế độ ảnh'); assertEq([...classifiers].join(), 'features', 'bộ phân loại');
+      assertTrue(vs.inspected >= 20, `đã chấm ${vs.inspected}`);          // vài chu kỳ đầu / cuối không có thân ở P1
+      assertEq(vs.escapes + vs.falseRejects + vs.notFound, 0, `nhận nhầm / không thấy: ${JSON.stringify(vs)}`);
+      const nests = w.releases.filter((r) => r.kind === 'nest'); const bins = w.releases.filter((r) => r.kind === 'bin');
+      assertTrue(nests.length >= 20 && bins.length >= 1, `nest ${nests.length}, thùng phế ${bins.length}`);
+      assertTrue(nests.every((r) => r.dist <= 0.001), `TCP–đích tối đa ${(Math.max(...nests.map((r) => r.dist)) * 1000).toFixed(3)} mm`);
+      assertTrue(nests.every((r) => Math.abs(r.yaw) <= 2.0), `yaw thân lúc thả tối đa ${Math.max(...nests.map((r) => Math.abs(r.yaw))).toFixed(2)}°`);
+      assertTrue(w.j4Max < J4_LIM / DEG - 10 && w.j4Min > -J4_LIM / DEG + 10, `J4 [${w.j4Min.toFixed(1)}, ${w.j4Max.toFixed(1)}]`);
+      assertEq(sim.zoneGuard.count, 0, 'vi phạm vùng'); assertEq(sim.plc.alarm, null, 'báo động');
+      assertEq(sim.model.validate().length, 0, 'model nhất quán');
+      const c = computeCounters(sim.model, sim.plc);
+      assertEq(c.total, c.ok + c.ng + c.wip, 'bảo toàn vật');
+      say(`chế độ ảnh: ${sim.plc.cycles} chu kỳ · đã chấm ${vs.inspected} · nest ${nests.length} (TCP–đích tối đa ${(Math.max(...nests.map((r) => r.dist)) * 1000).toFixed(3)} mm, yaw ≤ ${Math.max(...nests.map((r) => Math.abs(r.yaw))).toFixed(2)}°) · thùng phế ${bins.length} · xử lý TB ${(ms / nShots).toFixed(1)} ms`);
+    });
+
+    test('chế độ ảnh: kết luận đúng với thân NG đủ ba loại lỗi ở mọi tư thế (phân loại từ pixel, không đọc cờ)', () => {
+      const { sim, frame } = imageCell(99);
+      sim.demo.setEnabled(true);
+      const seen = new Map();
+      sim.model.events.on('visionDone', (e) => {
+        const p = sim.model.products.get(e.id);
+        if (p && p.isNG) seen.set(p.look.defect, (seen.get(p.look.defect) || 0) + 1);
+      });
+      let frames = 0;
+      while (seen.size < 3 && frames++ < 1500 / (2 * SIM_DT)) frame();
+      assertEq(seen.size, 3, `chỉ gặp ${[...seen.keys()]} sau ${sim.plc.cycles} chu kỳ`);
+      assertEq(sim.model.visionStats.escapes + sim.model.visionStats.falseRejects, 0, JSON.stringify(sim.model.visionStats));
+    });
+
+    test('không thấy thân trong ảnh (ảnh = nền): chụp lại 2 lần rồi dọn thân + đếm "không thấy"; PLC không kẹt, không E-Stop', () => {
+      const { sim, frame, vcam } = imageCell(5, { deliver: false });
+      const bg = Uint8ClampedArray.from(vcam.shot.data);
+      // thay bộ giao ảnh bằng ảnh trống (giả lập camera hỏng / thân không hiện)
+      sim.model.events.on('visionTrigger', (e) => sim.vision.deliver({ width: V.RES, height: V.RES, data: bg }, e.id));
+      sim.demo.setEnabled(true);
+      let faults = 0;
+      sim.model.events.on('visionFault', () => faults++);
+      let frames = 0;
+      while (sim.model.visionStats.notFound < 2 && frames++ < 400 / (2 * SIM_DT)) frame();
+      assertTrue(sim.model.visionStats.notFound >= 2, `notFound ${sim.model.visionStats.notFound}`);
+      assertEq(faults, sim.model.visionStats.notFound, 'sự kiện visionFault');
+      assertEq(sim.plc.alarm, null, 'không được chốt E-Stop'); assertEq(sim.zoneGuard.count, 0);
+      assertEq(sim.model.validate().length, 0, 'model nhất quán');
+    });
+
+    test('Vision Monitor: tạo DOM, đổi 3 chế độ xem, thu gọn, công tắc tư thế và nút chỉ bật khi IDLE', async () => {
+      const { VisionMonitor } = await import('../js/ui/visionMonitor.js');
+      const { sim, frame } = imageCell(21);
+      const host = document.createElement('div'); document.body.appendChild(host);
+      const mon = new VisionMonitor(host, { sim, captureBackground: () => ({ ok: true, msg: 'bg' }), bench: () => ({ ok: true, msg: 'bench' }) });
+      mon.setVisible(true);
+      assertEq(host.querySelector('#vision-monitor').hidden, false);
+      mon.update();
+      assertEq(mon.badge.textContent, 'ẢNH'); assertEq(mon.bgBtn.disabled, false, 'IDLE ⇒ bật'); assertEq(mon.poseBox.checked, true);
+      sim.demo.setEnabled(true);
+      let frames = 0;
+      while (!sim.vision.last && frames++ < 3000) frame();
+      sim.io.set('DI_01', 0);
+      mon.update();
+      assertEq(mon.bgBtn.disabled, true, 'RUN ⇒ tắt nút Chụp nền');
+      assertTrue(/^(OK|NG_[A-Z]+) · tin cậy \d+ %$/.test(mon.verdict.textContent), mon.verdict.textContent);
+      assertTrue(/Base Frame R1: x -?\d+\.\d · y -?\d+\.\d mm · θ/.test(mon.lines[0].textContent), mon.lines[0].textContent);
+      assertTrue(/ms/.test(mon.lines[2].textContent), 'thời gian xử lý');
+      assertTrue(/đã chấm \d+ · đúng \d+ · bỏ sót \d+ · loại nhầm \d+/.test(mon.acc.textContent), mon.acc.textContent);
+      const px = (view) => { mon.setView(view); mon.update(); mon._drawn = -1; mon.update(); return mon.ctx.getImageData(0, 0, V.RES, V.RES).data; };
+      const raw = Uint8ClampedArray.from(px('raw')); const mask = Uint8ClampedArray.from(px('mask')); const ai = Uint8ClampedArray.from(px('ai'));
+      const onlyBW = (d) => { for (let i = 0; i < d.length; i += 4) if (d[i] !== d[i + 1] || d[i + 1] !== d[i + 2] || (d[i] !== 0 && d[i] !== 255)) return false; return true; };
+      assertTrue(onlyBW(mask), 'mặt nạ phải đen/trắng');
+      assertTrue(!onlyBW(raw), 'ảnh gốc là ảnh màu');
+      let diff = 0; for (let i = 0; i < raw.length; i += 4) if (raw[i] !== ai[i] || raw[i + 1] !== ai[i + 1]) diff++;
+      assertTrue(diff > 100, `chế độ AI phải vẽ thêm khung/nhãn (${diff} pixel khác)`);
+      mon.setCollapsed(true);
+      assertEq(mon.body.hidden, true, 'thu gọn'); mon.setCollapsed(false); assertEq(mon.body.hidden, false);
+      mon.poseBox.checked = false; mon.poseBox.dispatchEvent(new Event('change'));
+      assertEq(sim.model.randomPose, false, 'công tắc tư thế');
+      host.remove();
+    });
+
+    run().then(() => {
+      const v = window.__v21 || {};
+      say(`quét θ: TCP–đích tối đa ${((v.worstDist || 0) * 1000).toFixed(3)} mm · yaw thân ≤ ${(v.worstYaw || 0).toFixed(2)}° · J4 [${(v.j4Lo || 0).toFixed(1)}, ${(v.j4Hi || 0).toFixed(1)}] · nhảy J4 ≤ ${(v.maxJump || 0).toFixed(2)}°/bước · k = ${(v.folds || []).join(',')}`);
+      say(`30 phút AUTO DEMO: tư thế BẬT ${v.cyclesOn} chu kỳ / ${v.cartonsOn} thùng · TẮT ${v.cyclesOff} chu kỳ / ${v.cartonsOff} thùng`);
+    });
+  </script>
+</body>
+</html>

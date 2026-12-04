@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Task 20 — xử lý ảnh 2D (trừ nền, blob, Image Moments) + bộ phân loại khuyết tật</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    #matrix { color: #ffb020; }
+    canvas { border: 1px solid #2a3744; margin-right: 8px; image-rendering: pixelated; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 20 — trừ nền · blob · Image Moments · ROI thẳng · phân loại OK / NG_SCRATCH / NG_MISALIGN / NG_COLOR</h3>
+  <div id="shots"></div>
+  <pre id="matrix"></pre>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { DEG, MM } from '../js/utils/math.js';
+    import { CellModel } from '../js/control/cellModel.js';
+    import { randomPose, randomLook, groundTruthMm } from '../js/vision/poseModel.js';
+    import { VisionCalibration, wrapDeg } from '../js/vision/calibration.js';
+    import { CvProcessor, BlobTools, cropUpright, rgbToHsv, hueDiffDeg } from '../js/vision/cvProcessor.js';
+    import { AiClassifier, CLASSES } from '../js/vision/aiClassifier.js';
+    import { robotWorldToBf, tToRxyz } from '../js/utils/coords.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { InfeedConveyorView } from '../js/scene/infeedConveyor.js';
+    import { ProductViews } from '../js/scene/products.js';
+    import { addLights } from '../js/scene/lights.js';
+    import { VisionCamera } from '../js/scene/visionCamera.js';
+
+    const { VISION: V, INFEED } = C;
+    const S = V.RES;
+    const MMPX = (V.FOV * 1000) / V.RES;
+    const cal = VisionCalibration.nominal('R1');
+    const R1 = C.ROBOTS.R1;
+
+    // ───────────── Ảnh tổng hợp (không cần WebGL) ─────────────
+    section('Hàm thuần trên ảnh tổng hợp');
+
+    /** Mặt nạ nhị phân của một hình chữ nhật w×h (px) xoay θ (CCW) tâm (uc, vc) — lấy mẫu từng pixel. */
+    function rectMask(w, h, uc, vc, thDeg, rw, rh) {
+      const m = new Uint8Array(w * h);
+      const c = Math.cos(thDeg * DEG); const s = Math.sin(thDeg * DEG);
+      for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+        const dx = u + 0.5 - uc; const dy = -(v + 0.5 - vc);
+        if (Math.abs(c * dx + s * dy) <= rw / 2 && Math.abs(-s * dx + c * dy) <= rh / 2) m[v * w + u] = 1;
+      }
+      return m;
+    }
+    const wrapD = (a) => wrapDeg(a);
+
+    test('rgbToHsv / hueDiffDeg: đỏ, trắng, màu đáy OK, màu lỗi; lệch tông vòng tròn', () => {
+      const a = rgbToHsv(255, 0, 0); assertNear(a.h, 0, 1e-9); assertNear(a.s, 1, 1e-9); assertNear(a.v, 1, 1e-9);
+      const w = rgbToHsv(255, 255, 255); assertNear(w.s, 0, 1e-9);
+      const ok = rgbToHsv(138, 148, 160); assertNear(ok.h, 212.727, 0.01); assertTrue(ok.s < 0.15, `S đáy OK ${ok.s}`);
+      for (const hex of V.DEFECT.COLOR_FLOORS) {
+        const n = parseInt(hex.slice(1), 16); const q = rgbToHsv((n >> 16) & 255, (n >> 8) & 255, n & 255);
+        assertTrue(q.s >= V.CLASSIFY.COLOR_S_MIN && hueDiffDeg(q.h, ok.h) >= V.CLASSIFY.COLOR_HUE_DEG, `màu lỗi ${hex} không tách được khỏi màu OK`);
+      }
+      assertNear(hueDiffDeg(350, 10), 20, 1e-9); assertNear(hueDiffDeg(10, 350), 20, 1e-9);
+    });
+
+    test('keepLargest giữ blob lớn nhất bỏ nhiễu; fillHoles lấp lỗ kín nhưng không lấp chỗ hở', () => {
+      const w = 40; const h = 30;
+      const t = new BlobTools(w, h);
+      const src = new Uint8Array(w * h); const dst = new Uint8Array(w * h);
+      for (let v = 2; v < 12; v++) for (let u = 2; u < 14; u++) src[v * w + u] = 1;      // 120 px
+      for (let v = 15; v < 28; v++) for (let u = 20; u < 38; u++) src[v * w + u] = 1;    // 234 px
+      src[0] = 1; src[w * 29 + 39] = 1; src[5 * w + 30] = 1;                              // nhiễu
+      assertEq(t.keepLargest(src, dst), 234, 'diện tích blob lớn nhất');
+      assertEq(dst.reduce((a, b) => a + b, 0), 234, 'chỉ blob lớn');
+      const m = new Uint8Array(w * h);
+      for (let v = 5; v < 20; v++) for (let u = 5; u < 25; u++) m[v * w + u] = 1;
+      for (let v = 9; v < 12; v++) for (let u = 9; u < 12; u++) m[v * w + u] = 0;          // lỗ kín 3×3
+      for (let v = 14; v < 16; v++) for (let u = 14; u < 25; u++) m[v * w + u] = 0;        // rãnh chạm mép phải ⇒ hở
+      const area = t.fillHoles(m);
+      assertEq(m[10 * w + 10], 1, 'lỗ kín phải được lấp');
+      assertEq(m[14 * w + 20], 0, 'rãnh hở thì không lấp');
+      assertEq(area, m.reduce((a, b) => a + b, 0), 'diện tích trả về');
+    });
+
+    test('Image Moments: tâm sai < 0.3 px; trục chính hình chữ nhật 30×12 mm sai < 0.5° ở 36 góc; hình vuông đẳng hướng', () => {
+      const t = new BlobTools(S, S);
+      const rw = 30 / MMPX; const rh = 12 / MMPX;
+      let worst = 0;
+      for (let k = 0; k < 36; k++) {
+        const th = -85 + k * 5 + 0.37;
+        const uc = 100.3 + k; const vc = 120.6 - k * 0.5;
+        const mm = t.moments(rectMask(S, S, uc, vc, th, rw, rh));
+        assertNear(mm.uc, uc, 0.3, 'uc'); assertNear(mm.vc, vc, 0.3, 'vc');   // mặt nạ lấy mẫu từng pixel (hình 38×15 px) nên chính nó đã lệch tới ~0.2 px
+        worst = Math.max(worst, Math.abs(wrapD(((mm.axisCcw_deg - th + 90) % 180 + 180) % 180 - 90)));
+        assertTrue(mm.anisotropy > 0.5, 'chữ nhật phải dị hướng');
+      }
+      assertTrue(worst < 0.5, `trục chính lệch ${worst.toFixed(2)}°`);
+      const sq = t.moments(rectMask(S, S, 128, 128, 17, 60 / MMPX, 60 / MMPX));
+      assertTrue(sq.anisotropy < 0.01, `hình vuông phải đẳng hướng, nhận ${sq.anisotropy}`);
+    });
+
+    test('mô-men bậc 4: θ mod 90° của hình vuông 60 mm sai < 0.3° trong [−45°, 45°)', () => {
+      const t = new BlobTools(S, S);
+      let worst = 0;
+      for (let th = -44.5; th < 45; th += 2.5) {
+        const mask = rectMask(S, S, 127.7, 130.2, th, 60 / MMPX, 60 / MMPX);
+        const mm = t.moments(mask);
+        const f = t.fourFold(mask, mm.uc, mm.vc);
+        worst = Math.max(worst, Math.abs(wrapD(f.theta_deg - th)));
+      }
+      assertTrue(worst < 0.3, `lệch ${worst.toFixed(3)}°`);
+    });
+
+    test('cropUpright: ROI 96×96 xoay thẳng — tem (nằm +12 mm theo +y thân) rơi đúng phía trên tâm ROI', () => {
+      const roi = V.CV.ROI_PX;
+      for (const th of [-40, -12.5, 0, 23, 44]) {
+        // ảnh: nền đen, tem trắng 30×12 mm đặt ở (0, +12 mm) trong khung thân xoay th, tâm thân (100.5, 140.25)
+        const img = { width: S, height: S, data: new Uint8ClampedArray(S * S * 4).fill(0) };
+        const uc = 100.5; const vc = 140.25;
+        const c = Math.cos(th * DEG); const s = Math.sin(th * DEG);
+        for (let v = 0; v < S; v++) for (let u = 0; u < S; u++) {
+          const dx = u + 0.5 - uc; const dy = -(v + 0.5 - vc);
+          const lx = (c * dx + s * dy) * MMPX; const ly = (-s * dx + c * dy) * MMPX;
+          const i = (v * S + u) * 4;
+          img.data[i + 3] = 255;
+          if (Math.abs(lx) <= 15 && Math.abs(ly - 12) <= 6) { img.data[i] = img.data[i + 1] = img.data[i + 2] = 255; }
+        }
+        const out = new Uint8ClampedArray(roi * roi * 4);
+        cropUpright(img, uc, vc, th, out, roi);
+        let n = 0; let sx = 0; let sy = 0;
+        for (let i = 0; i < roi; i++) for (let j = 0; j < roi; j++) if (out[(i * roi + j) * 4] > 127) { n++; sx += j + 0.5 - roi / 2; sy += -(i + 0.5 - roi / 2); }
+        assertTrue(n > 0, `θ=${th}: ROI trống`);
+        assertNear((sx / n) * MMPX, 0, 0.4, `θ=${th}: tem lệch ngang`);
+        assertNear((sy / n) * MMPX, 12, 0.4, `θ=${th}: tem không ở +12 mm phía trên`);
+      }
+    });
+
+    // ───────────── Ảnh render thật ─────────────
+    section('Ảnh render thật từ camera P1 (cùng cảnh Task 19)');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 64;
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(C.PALETTE.background);
+    scene.fog = new THREE.Fog(C.PALETTE.background, 7, 17);
+    addLights(scene);
+    scene.add(new FloorDeck().group);
+    const infeedView = new InfeedConveyorView();
+    scene.add(infeedView.group);
+    const model = new CellModel({ rng: new Rng(7) });
+    const products = new ProductViews(model, scene, {});
+    const vcam = new VisionCamera(renderer, scene);
+    const proc = new CvProcessor();
+    const ai = new AiClassifier();
+
+    const clearBelt = () => { for (const b of model.beltBodies()) model.debugDiscard(b.id); };
+    function place(pose, look) {
+      clearBelt();
+      const b = model.spawnBody(INFEED.p1.x, { pose });
+      if (look) b.look = look;
+      products.sync();
+      return b;
+    }
+    /** Ảnh hiện tại (bản sao) có thể cộng nhiễu ±amp mức xám mỗi kênh. */
+    function shotOf(noise = 0, rng = null) {
+      const d = Uint8ClampedArray.from(vcam.capture({}).data);
+      if (noise) for (let i = 0; i < d.length; i += 4) for (let c = 0; c < 3; c++) d[i + c] += Math.round(rng.range(-noise, noise));
+      return { width: S, height: S, data: d };
+    }
+    clearBelt(); products.sync();
+    const bgShot = shotOf();
+    proc.setBackground(bgShot);
+
+    const CODE_OF = { null: 'OK', scratch: 'NG_SCRATCH', label: 'NG_MISALIGN', color: 'NG_COLOR' };
+    function lookOfKind(rng, kind) {
+      for (let i = 0; i < 200; i++) { const l = randomLook(rng, kind !== null); if (l.defect === kind) return l; }
+      throw new Error(`không sinh được lỗi ${kind}`);
+    }
+    function truthBf(b) {
+      const gt = groundTruthMm(b);
+      const base = tToRxyz(R1.base.x, 0, R1.base.z);
+      return { gt, bf: robotWorldToBf(base.x_mm, base.y_mm, R1.yawDeg, gt.X_mm, gt.Y_mm, {}) };
+    }
+
+    function measure(noise, count, seed) {
+      const r = new Rng(seed);
+      let worstC = 0; let sumC = 0; let worstA = 0; let sumA = 0; let worstRz = 0; let unresolved = 0;
+      for (let i = 0; i < count; i++) {
+        const b = place(randomPose(r), randomLook(r, i % 2 === 0));
+        const res = proc.process(shotOf(noise, r));
+        assertTrue(res.found, `không thấy thân (mẫu ${i}): ${res.reason}`);
+        if (!res.thetaResolved) unresolved++;
+        const { gt, bf: tbf } = truthBf(b);
+        const est = cal.pixelToBf(res.u, res.v, res.theta_deg, {});
+        const dC = Math.hypot(est.x_mm - tbf.x_mm, est.y_mm - tbf.y_mm);
+        const dA = Math.abs(wrapDeg(est.theta_world_deg - gt.theta_deg));
+        const rzTrue = wrapDeg(gt.theta_deg - R1.yawDeg);
+        worstC = Math.max(worstC, dC); sumC += dC; worstA = Math.max(worstA, dA); sumA += dA;
+        worstRz = Math.max(worstRz, Math.abs(wrapDeg(est.rz_deg - rzTrue)));
+      }
+      return { worstC, meanC: sumC / count, worstA, meanA: sumA / count, worstRz, unresolved };
+    }
+
+    test('không có nền ⇒ "no-background"; băng trống ⇒ "no-object" (không ném lỗi)', () => {
+      const p2 = new CvProcessor();
+      assertEq(p2.process(bgShot).found, false); assertEq(p2.result.reason, 'no-background');
+      clearBelt(); products.sync();
+      const r = proc.process(shotOf());
+      assertEq(r.found, false); assertEq(r.reason, 'no-object');
+    });
+
+    test('300 tư thế ngẫu nhiên (OK + NG): tâm trong Base Frame R1 < 0.5 mm, θ < 1.0°, rz_BF < 1.0°, mọi θ phân giải đủ 360°', () => {
+      const m = measure(0, 300, 20241);
+      window.__v20 = { ...window.__v20, clean: m };
+      assertEq(m.unresolved, 0, 'θ chưa phân giải (thiếu tem)');
+      assertTrue(m.worstC < 0.5, `tâm lệch ${m.worstC.toFixed(3)} mm (TB ${m.meanC.toFixed(3)})`);
+      assertTrue(m.worstA < 1.0, `θ lệch ${m.worstA.toFixed(3)}° (TB ${m.meanA.toFixed(3)})`);
+      assertTrue(m.worstRz < 1.0, `rz lệch ${m.worstRz.toFixed(3)}°`);
+    });
+
+    test('cùng các ngưỡng khi ảnh có nhiễu cộng ±2 mức xám mỗi kênh (200 mẫu)', () => {
+      const m = measure(2, 200, 99);
+      window.__v20 = { ...window.__v20, noisy: m };
+      assertEq(m.unresolved, 0, 'θ chưa phân giải');
+      assertTrue(m.worstC < 0.5, `tâm lệch ${m.worstC.toFixed(3)} mm`);
+      assertTrue(m.worstA < 1.0, `θ lệch ${m.worstA.toFixed(3)}°`);
+    });
+
+    test('bóng đổ không làm lệch tâm: tâm đo từ blob thân vẫn < 0.5 mm ở góc xoay lớn nhất (±45°) và sát cữ chặn', () => {
+      for (const th of [-45, -44, 44, 45]) {
+        const pose = { dx_mm: 0, dz_mm: 0, theta_deg: th };
+        const b = place(pose, null);
+        const res = proc.process(shotOf());
+        const w = cal.pixelToWorldMm(res.u, res.v, {});
+        const gt = groundTruthMm(b);
+        assertTrue(Math.hypot(w.X_mm - gt.X_mm, w.Y_mm - gt.Y_mm) < 0.5, `θ=${th}: tâm lệch`);
+      }
+    });
+
+    test('phân loại: ma trận nhầm lẫn 600 ảnh (300 OK + 100 mỗi loại lỗi, có nhiễu ±2): chính xác ≥ 98 %, OK bị loại nhầm ≤ 1 %, mỗi loại lỗi bắt ≥ 95 %', () => {
+      const r = new Rng(555);
+      const kinds = [null, 'scratch', 'label', 'color'];
+      const per = { null: 300, scratch: 100, label: 100, color: 100 };
+      const mat = Object.fromEntries(CLASSES.map((t) => [t, Object.fromEntries(CLASSES.map((p) => [p, 0]))]));
+      let hit = 0; let tot = 0;
+      const wrong = [];
+      for (const kind of kinds) {
+        for (let i = 0; i < per[kind]; i++) {
+          const look = lookOfKind(r, kind);
+          const b = place(randomPose(r), look);
+          const res = proc.process(shotOf(2, r));
+          assertTrue(res.found, 'không thấy thân');
+          const out = ai.classify(proc.roi);
+          const truth = CODE_OF[b.look.defect];
+          mat[truth][out.code]++;
+          tot++; if (out.code === truth) hit++; else if (wrong.length < 6) wrong.push(`${truth}→${out.code} ${JSON.stringify(out.scores)}`);
+        }
+      }
+      const acc = hit / tot;
+      const falseReject = (300 - mat.OK.OK) / 300;
+      const rows = CLASSES.map((t) => `${t.padEnd(12)} ${CLASSES.map((p) => String(mat[t][p]).padStart(5)).join('')}`);
+      document.getElementById('matrix').textContent = `Ma trận nhầm lẫn (hàng = thật, cột = dự đoán)\n${''.padEnd(12)} ${CLASSES.map((p) => p.slice(-5).padStart(5)).join('')}\n${rows.join('\n')}\nChính xác ${(acc * 100).toFixed(2)} % · OK bị loại nhầm ${(falseReject * 100).toFixed(2)} %`;
+      window.__v20 = { ...window.__v20, acc, falseReject, mat, wrong };
+      assertTrue(acc >= 0.98, `chính xác ${(acc * 100).toFixed(2)} % — sai: ${wrong.join(' | ')}`);
+      assertTrue(falseReject <= 0.01, `OK bị loại nhầm ${(falseReject * 100).toFixed(2)} %`);
+      for (const k of ['scratch', 'label', 'color']) assertTrue(mat[CODE_OF[k]][CODE_OF[k]] / per[k] >= 0.95, `bắt ${k} chỉ ${mat[CODE_OF[k]][CODE_OF[k]]}/${per[k]}`);
+    });
+
+    test('băng đã chạy lệch pha so với ảnh nền (vạch cuộn dịch 5 pha khác nhau): vạch không thành tiền cảnh, đo vẫn < 0.5 mm / 1.0° và phân loại đúng', () => {
+      const r = new Rng(77);
+      const kinds = [null, 'scratch', 'label', 'color'];
+      let worstC = 0; let worstA = 0; let bad = 0;
+      for (const phase of [0.13, 0.31, 0.5, 0.74, 0.91]) {
+        infeedView.beltTex.offset.x = phase;
+        for (let i = 0; i < 16; i++) {
+          const kind = kinds[i % 4];
+          const b = place(randomPose(r), lookOfKind(r, kind));
+          const res = proc.process(shotOf(2, r));
+          assertTrue(res.found, `phase ${phase}: không thấy thân`);
+          const { gt, bf: tbf } = truthBf(b);
+          const est = cal.pixelToBf(res.u, res.v, res.theta_deg, {});
+          worstC = Math.max(worstC, Math.hypot(est.x_mm - tbf.x_mm, est.y_mm - tbf.y_mm));
+          worstA = Math.max(worstA, Math.abs(wrapDeg(est.theta_world_deg - gt.theta_deg)));
+          if (ai.classify(proc.roi).code !== CODE_OF[b.look.defect]) bad++;
+        }
+      }
+      infeedView.beltTex.offset.x = 0;
+      assertTrue(worstC < 0.5, `tâm lệch ${worstC.toFixed(3)} mm`); assertTrue(worstA < 1.0, `θ lệch ${worstA.toFixed(3)}°`);
+      assertEq(bad, 0, 'phân loại sai khi băng lệch pha');
+    });
+
+    test('thân NG có nhãn đỏ "X" (đã chấm) hay thân OK vẫn cho cùng kết quả — ảnh không chứa nhãn', () => {
+      const r = new Rng(31);
+      const b = place(randomPose(r), lookOfKind(r, 'scratch'));
+      const a = proc.process(shotOf()); const ca = ai.classify(proc.roi).code;
+      b.inspected = true; products.sync();
+      const c2 = proc.process(shotOf()); const cb = ai.classify(proc.roi).code;
+      assertEq(ca, cb, 'nhãn không được đổi kết quả'); assertNear(a.u, c2.u, 1e-9); assertEq(ca, 'NG_SCRATCH');
+    });
+
+    test('thời gian: xử lý + phân loại một ảnh 256×256 ≤ 10 ms (TB trên 100 ảnh có nhiễu)', () => {
+      const r = new Rng(8);
+      const imgs = [];
+      for (let i = 0; i < 100; i++) { place(randomPose(r), randomLook(r, i % 3 === 0)); imgs.push(shotOf(2, r)); }
+      proc.process(imgs[0]); ai.classify(proc.roi);         // khởi động JIT
+      const t0 = performance.now();
+      for (const im of imgs) { proc.process(im); ai.classify(proc.roi); }
+      const ms = (performance.now() - t0) / imgs.length;
+      window.__v20 = { ...window.__v20, ms };
+      assertTrue(ms <= 10, `${ms.toFixed(2)} ms/ảnh`);
+    });
+
+    test('hiển thị ví dụ: 6 ảnh gốc + mặt nạ + ROI thẳng của các loại', () => {
+      const r = new Rng(4);
+      const box = document.getElementById('shots');
+      for (const kind of [null, 'scratch', 'label', 'color', null, 'scratch']) {
+        place(randomPose(r), lookOfKind(r, kind));
+        const img = shotOf();
+        proc.process(img);
+        const put = (rgba, w, h, scale) => {
+          const cv = document.createElement('canvas'); cv.width = w; cv.height = h; cv.style.width = `${w * scale}px`;
+          cv.getContext('2d').putImageData(new ImageData(Uint8ClampedArray.from(rgba), w, h), 0, 0); box.appendChild(cv);
+        };
+        put(img.data, S, S, 0.6);
+        const mk = new Uint8ClampedArray(S * S * 4); for (let k = 0; k < S * S; k++) { mk[k * 4] = mk[k * 4 + 1] = mk[k * 4 + 2] = proc.mask[k] * 255; mk[k * 4 + 3] = 255; }
+        put(mk, S, S, 0.6);
+        put(proc.roi, V.CV.ROI_PX, V.CV.ROI_PX, 1.2);
+        box.appendChild(document.createElement('br'));
+      }
+    });
+
+    // ───────────── Ràng buộc kiến trúc & ONNX ─────────────
+    section('Quét mã nguồn, ONNX (runtime giả) và fallback');
+
+    test('quét mã: cvProcessor / aiClassifier không đọc isNG, look, pose, defect của model; vision/ không import THREE/DOM', async () => {
+      const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+      for (const f of ['cvProcessor.js', 'aiClassifier.js', 'calibration.js', 'poseModel.js']) {
+        const src = strip(await (await fetch(`../js/vision/${f}`)).text());
+        assertTrue(!/from\s+['"]three/.test(src) && !/\bdocument\b|\bwindow\b|\bHTMLElement\b/.test(src), `${f} dính THREE/DOM`);
+        assertTrue(!/from\s+['"]\.\.\/(scene|ui|robots)\//.test(src), `${f} import tầng View`);
+        if (f === 'cvProcessor.js' || f === 'aiClassifier.js') {
+          assertTrue(!/\bisNG\b|\.look\b|\.pose\b|\.defect\b|cellModel|poseModel|groundTruth/.test(src), `${f} chạm dữ liệu của model`);
+        }
+      }
+    });
+
+    /** runtime ONNX giả: ghi lại tensor, trả logit cố định */
+    function fakeOrt({ logits, failCreate = false, failRun = false } = {}) {
+      const seen = {};
+      class Tensor { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; seen.tensor = this; } }
+      return {
+        seen,
+        ort: {
+          Tensor,
+          InferenceSession: {
+            create: async (url) => {
+              seen.url = url;
+              if (failCreate) throw new Error('không tải được mô hình');
+              return { inputNames: ['input'], outputNames: ['logits'], run: async (feeds) => { seen.feeds = feeds; if (failRun) throw new Error('lỗi suy luận'); return { logits: { data: Float32Array.from(logits) } }; } };
+            },
+          },
+        },
+      };
+    }
+    const sampleRoi = () => { place({ dx_mm: 3, dz_mm: -4, theta_deg: 20 }, null); proc.process(shotOf()); return proc.roi; };
+
+    test('ONNX (runtime giả): nạp được ⇒ mode "onnx"; tensor [1,3,64,64] ∈ [0,1], cắt giữa ROI; đầu ra softmax đúng thứ tự lớp', async () => {
+      const f = fakeOrt({ logits: [0.1, 0.2, 6, 0.1] });
+      const a = new AiClassifier();
+      assertEq(a.mode, 'features', 'trước khi nạp');
+      assertEq(await a.enableOnnx({ modelUrl: 'model.onnx', loadOrt: async () => f.ort }), 'onnx');
+      const roi = Uint8ClampedArray.from(sampleRoi());
+      const R = V.CV.ROI_PX; const N = V.CLASSIFY.ONNX_INPUT_PX; const off = (R - N) >> 1;
+      roi[((off + 5) * R + (off + 7)) * 4] = 204;                              // pixel đỏ đặc biệt ở (hàng 5, cột 7) của ảnh cắt
+      const out = await a.classifyAsync(roi);
+      assertEq(out.mode, 'onnx'); assertEq(out.code, CLASSES[2]); assertEq(out.kind, 'misalign'); assertTrue(out.ng, 'ng');
+      assertEq(f.seen.url, 'model.onnx');
+      assertEq(JSON.stringify(f.seen.tensor.dims), JSON.stringify([1, 3, N, N]), 'dims'); assertEq(f.seen.tensor.type, 'float32');
+      assertNear(f.seen.tensor.data[5 * N + 7], 0.8, 1e-6, 'kênh R tại (5,7)');
+      assertEq(Object.keys(f.seen.feeds)[0], 'input', 'tên đầu vào lấy từ phiên');
+      assertTrue(f.seen.tensor.data.every((v) => v >= 0 && v <= 1), 'giá trị ngoài [0,1]');
+      assertNear(out.scores.reduce((s, x) => s + x, 0), 1, 1e-6, 'softmax');
+      assertTrue(out.scores[2] > 0.9, 'điểm lớp thắng');
+    });
+
+    test('ONNX lỗi các kiểu (không có thư viện / không tải được mô hình / suy luận lỗi / không đưa modelUrl) ⇒ về "features", ghi lý do, vẫn phân loại đúng', async () => {
+      const roi = sampleRoi();
+      const expect = ai.classify(roi).code;
+      const cases = [
+        ['không import được', { modelUrl: 'm.onnx', loadOrt: async () => { throw new Error('offline'); } }],
+        ['tải mô hình hỏng', { modelUrl: 'm.onnx', loadOrt: async () => fakeOrt({ logits: [1, 0, 0, 0], failCreate: true }).ort }],
+        ['importmap không có onnxruntime-web (loader mặc định)', { modelUrl: 'm.onnx' }],
+        ['không có modelUrl', { loadOrt: async () => fakeOrt({ logits: [1, 0, 0, 0] }).ort }],
+      ];
+      for (const [name, opt] of cases) {
+        const a = new AiClassifier();
+        assertEq(await a.enableOnnx(opt), 'features', name);
+        assertTrue(typeof a.onnxError === 'string' && a.onnxError.length > 0, `${name}: thiếu lý do`);
+        const out = await a.classifyAsync(roi);
+        assertEq(out.mode, 'features', name); assertEq(out.code, expect, name);
+      }
+      const f = fakeOrt({ logits: [1, 0, 0, 0], failRun: true });
+      const a = new AiClassifier();
+      await a.enableOnnx({ modelUrl: 'm.onnx', loadOrt: async () => f.ort });
+      assertEq(a.mode, 'onnx');
+      const out = await a.classifyAsync(roi);
+      assertEq(out.mode, 'features', 'suy luận lỗi phải về features'); assertEq(a.mode, 'features'); assertTrue(/suy luận/.test(a.onnxError), 'lý do');
+    });
+
+    run();
+  </script>
+</body>
+</html>

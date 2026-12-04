@@ -77,7 +77,7 @@ export class Sandbox {
     if (!this.idleStatus().ok) return;
     const body = leadAtP1(this.model);
     if (!body) return;
-    body.isNG = this.switches[SANDBOX.NG_SWITCH];
+    this.model.setNG(body, this.switches[SANDBOX.NG_SWITCH]);   // vẽ lại lỗi trên mặt thân cho khớp
     body.inspected = true;
   }
 

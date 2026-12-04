@@ -60,6 +60,7 @@ export class ManualJobs {
         const ng = this._ngNext;
         if (!ng) this.setup.prepareS1();
         this.setup.prepareP1(ng);
+        y.resetVisionPick();                  // không có kết quả ảnh: gắp tại điểm nhà máy P1
         y.in[3] = ng;
         this._ngNext = !ng;
         break;

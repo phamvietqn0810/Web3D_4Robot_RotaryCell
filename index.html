@@ -17,11 +17,13 @@
   <link rel="stylesheet" href="css/layout.css">
   <link rel="stylesheet" href="css/components.css">
   <link rel="stylesheet" href="css/pendant.css">
+  <link rel="stylesheet" href="css/vision.css">
   <script type="importmap">
   {
     "imports": {
       "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+      "onnxruntime-web": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/esm/ort.min.js"
     }
   }
   </script>
@@ -85,6 +87,7 @@
         <tr><td>- / =</td><td>Giảm / tăng tốc độ mô phỏng (0.2× … 3.0×)</td></tr>
         <tr><td>R T Y U G</td><td>Chạy tay job R1 / R2 / R3 / R4 / cả 4 (khi PLC IDLE)</td></tr>
         <tr><td>Shift + 1…4</td><td>Đặt sẵn vật tại trạm S1…S4</td></tr>
+        <tr><td>V</td><td>Thử thị giác: thân xoay ngẫu nhiên tại P1 + ảnh camera (khi IDLE)</td></tr>
         <tr><td>Z · D</td><td>Vùng AABB + marker TCP · bảng debug</td></tr>
         <tr><td>P</td><td>Mở / đóng Teach Pendant (đóng = gạt về REMOTE)</td></tr>
         <tr><td>Shift</td><td>Pendant ở TEACH: Enable Switch nấc giữa · Shift+Ctrl / bấm đúp Shift = bóp mạnh</td></tr>

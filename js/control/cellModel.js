@@ -5,7 +5,8 @@
 //   Nắp  (lid) : inMagazine → inTool(R2) → onBody(thân)
 import { Rng } from '../utils/rng.js';
 import { EventBus } from '../utils/eventBus.js';
-import { NG_RATE, TABLE, OUTFEED, INFEED } from '../config.js';
+import { NG_RATE, TABLE, OUTFEED, INFEED, VISION } from '../config.js';
+import { ZERO_POSE, randomPose, randomLook } from '../vision/poseModel.js';
 
 export const OWNER = Object.freeze({
   ON_BELT: 'onBelt',
@@ -36,15 +37,26 @@ const TRANSITIONS = Object.freeze({
   },
 });
 
-export const BIN_CAPACITY = 6;      // số thân NG còn "hiện diện" trong thùng phế (cũ hơn bị dọn, thống kê vẫn đếm)
+/**
+ * Thân này có phải NG theo QUYẾT ĐỊNH của hệ thống không (CLAUDE.md §5.9): kết luận của camera nếu đã có,
+ * chưa có (debug / chạy thử không qua camera) thì rơi về cờ sự thật `isNG`. PLC và receptacle chỉ dùng hàm này.
+ */
+export function verdictNG(p) {
+  return p.verdict ? p.verdict.ng : p.isNG;
+}
+
+export const BIN_CAPACITY = 6;     // số thân NG còn "hiện diện" trong thùng phế (cũ hơn bị dọn, thống kê vẫn đếm)
 export const CARTON_SLOTS = 4;
 export const TOOL_IDS = Object.freeze(['R1', 'R2', 'R3', 'R4']);
 
 export class CellModel {
-  /** @param {{rng?:Rng, ngRate?:number}} [o] */
-  constructor({ rng = new Rng(), ngRate = NG_RATE } = {}) {
+  /** @param {{rng?:Rng, ngRate?:number, randomPose?:boolean}} [o] randomPose: sinh thân với tư thế ngẫu nhiên trên băng */
+  constructor({ rng = new Rng(), ngRate = NG_RATE, randomPose: randPose = VISION.RANDOM_POSE } = {}) {
     this.rng = rng;
     this.ngRate = ngRate;
+    this.randomPose = randPose;
+    // Dòng ngẫu nhiên riêng cho tư thế/ngoại hình: bật/tắt tính năng này không làm đổi dãy OK/NG của `rng` chính.
+    this._lookRng = new Rng((rng.seed ^ 0x5bd1e995) >>> 0);
     this.events = new EventBus(); // productAdded/Removed, cartonAdded/Removed, transfer
     /** @type {Map<string, object>} */
     this.products = new Map();
@@ -56,6 +68,8 @@ export class CellModel {
     this._bin = [];                                            // id thân trong thùng phế (cũ → mới)
     this._lidAtMagazine = null;
     this.stats = { spawned: 0, lids: 0, ngBinned: 0, okPacked: 0, cartonsSpawned: 0, cartonsShipped: 0, discarded: 0 };
+    /** Độ chính xác của thị giác: đã chấm · đúng · bỏ sót (NG thật → OK) · loại nhầm (OK thật → NG) · không thấy thân. */
+    this.visionStats = { inspected: 0, correct: 0, escapes: 0, falseRejects: 0, notFound: 0 };
   }
 
   _id(prefix) {
@@ -65,15 +79,59 @@ export class CellModel {
 
   // ───────────── Sinh vật ─────────────
 
-  /** Sinh thân vỏ trên băng tải vào. NG gán ngẫu nhiên (seed) nhưng chỉ lộ ra sau khi camera chấm. */
-  spawnBody(x = INFEED.spawnX) {
+  /**
+   * Sinh thân vỏ trên băng tải vào. NG gán ngẫu nhiên (seed); lỗi thật sự nằm trên mặt thân (`look`),
+   * cờ `isNG` chỉ được "lộ" ra cho PLC sau khi camera chấm (`inspected`).
+   */
+  spawnBody(x = INFEED.spawnX, { pose } = {}) {
+    const isNG = this.rng.chance(this.ngRate);
     const p = {
-      id: this._id('B'), kind: 'body', isNG: this.rng.chance(this.ngRate), inspected: false,
+      id: this._id('B'), kind: 'body', isNG, inspected: false, verdict: null, gripYaw: 0,   // gripYaw (rad): thân lệch yaw so với đầu hút khi đang giữ
       x, lidId: null, screwed: false, owner: { kind: OWNER.ON_BELT },
+      pose: pose || (this.randomPose ? this.sampleBodyPose() : { ...ZERO_POSE }),   // tư thế trên băng (so với P1 danh định)
+      look: randomLook(this._lookRng, isNG),                                  // thứ camera nhìn thấy trên mặt thân
     };
     this.products.set(p.id, p);
     this.stats.spawned++;
     this.events.emit('productAdded', p);
+    return p;
+  }
+
+  /** Một tư thế ngẫu nhiên trên băng (dòng ngẫu nhiên riêng, có seed) — cũng dùng cho bàn thử thị giác. */
+  sampleBodyPose() {
+    return randomPose(this._lookRng);
+  }
+
+  /** Tung đồng xu có seed (dòng riêng của thị giác) — cho bàn thử thị giác chọn OK/NG. */
+  lookChance(p) {
+    return this._lookRng.chance(p);
+  }
+
+  /**
+   * Ghi KẾT LUẬN của camera cho thân (CLAUDE.md §5.9) và đếm độ chính xác so với sự thật nền `isNG`.
+   * @param {object} body
+   * @param {{ng:boolean, code:string, confidence:number}} verdict
+   */
+  setVerdict(body, verdict) {
+    body.verdict = verdict;
+    body.inspected = true;
+    const s = this.visionStats;
+    s.inspected++;
+    if (verdict.ng === body.isNG) s.correct++;
+    else if (body.isNG) s.escapes++;
+    else s.falseRejects++;
+    this.events.emit('visionDone', { id: body.id, ng: verdict.ng });
+  }
+
+  /** Đặt lại OK/NG của thân (debug/chạy thử) và vẽ lại đúng lỗi/không lỗi lên mặt thân cho khớp. */
+  setNG(bodyOrId, ng) {
+    const p = typeof bodyOrId === 'string' ? this.get(bodyOrId) : bodyOrId;
+    p.isNG = !!ng;
+    p.verdict = null;                                  // đặt tay ⇒ kết luận cũ của camera không còn đúng
+    if (!!p.look.defect !== p.isNG) {
+      p.look = randomLook(this._lookRng, p.isNG);
+      this.events.emit('lookChanged', p);
+    }
     return p;
   }
 
@@ -162,14 +220,14 @@ export class CellModel {
         break;
       }
       case OWNER.IN_NEST: {
-        if (p.isNG) throw new Error(`Thân NG ${id} không được lên mâm xoay`);
+        if (verdictNG(p)) throw new Error(`Thân bị camera kết luận NG ${id} không được lên mâm xoay`);
         if (!Number.isInteger(info.nest) || info.nest < 0 || info.nest >= TABLE.stationsCount) throw new Error('Nest không hợp lệ');
         if (this._nest[info.nest]) throw new Error(`Nest ${info.nest} đã có ${this._nest[info.nest]}`);
         owner = { kind, nest: info.nest };
         break;
       }
       case OWNER.IN_BIN: {
-        if (!p.isNG) throw new Error(`Chỉ thân NG mới vào thùng phế (${id} là OK)`);
+        if (!verdictNG(p)) throw new Error(`Chỉ thân bị kết luận NG mới vào thùng phế (${id} là OK)`);
         owner = { kind, index: this.stats.ngBinned };
         break;
       }
@@ -277,7 +335,7 @@ export class CellModel {
     if (!c || c.isFull) return null;
     const slot = c.slots.findIndex((s) => s === null);
     const body = this.spawnBody();
-    body.isNG = false;
+    this.setNG(body, false);
     this.transfer(body.id, OWNER.IN_TOOL, { tool: 'R1' });
     this.transfer(body.id, OWNER.IN_NEST, { nest });
     const lid = this.ensureLid();
@@ -325,7 +383,7 @@ export class CellModel {
           if (this._nest[p.owner.nest] !== p.id) errs.push(`${p.id}: bảng nest không khớp`);
           if (seenNest.has(p.owner.nest)) errs.push(`Nest ${p.owner.nest} có 2 vật`);
           seenNest.add(p.owner.nest);
-          if (p.isNG) errs.push(`${p.id}: thân NG nằm trên mâm`);
+          if (verdictNG(p)) errs.push(`${p.id}: thân bị kết luận NG nằm trên mâm`);
           break;
         case OWNER.IN_TOOL:
           if (this._tool[p.owner.tool] !== p.id) errs.push(`${p.id}: bảng tool không khớp`);

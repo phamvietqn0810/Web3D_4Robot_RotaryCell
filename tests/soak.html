@@ -26,7 +26,8 @@
     const MINUTES = Number(q.get('minutes') || 30);
     const SEED = q.has('seed') ? Number(q.get('seed')) : 42;
     const out = document.getElementById('out');
-    const sim = new Sim({ seed: SEED });
+    const POSE = q.get('pose') !== '0';             // mặc định BẬT tư thế ngẫu nhiên (cấu hình của ứng dụng); ?pose=0 = mốc cũ
+    const sim = new Sim({ seed: SEED, randomPose: POSE });
     sim.demo.setEnabled(true);
 
     const problems = [];
@@ -49,6 +50,8 @@
       check(c.total === c.ok + c.ng + c.wip && c.wip >= 0 && c.wip <= 12, `bảo toàn vật: ${JSON.stringify(c)}`);
       check(model.stats.okPacked === model.stats.cartonsShipped * 4, 'mỗi thùng ra đúng 4 sản phẩm');
       check(ROBOT_IDS.every((id) => !sim.yrcs[id].fault), 'robot lỗi');
+      const vs = model.visionStats;
+      check(vs.escapes + vs.falseRejects + vs.notFound === 0, `thị giác nhận nhầm: ${JSON.stringify(vs)}`);
       check(plc.cycleTimes.every((t) => t < 30), `có chu kỳ > 30 s: ${Math.max(...plc.cycleTimes).toFixed(1)}`);
       check(udp.log.length <= 48 && plc.alarms.length <= 200 && sim.io.history.length <= 400 && udp._queue.length < 16 && model.products.size < 40, 'cấu trúc dữ liệu không bị phình');
       check(ROBOT_IDS.every((id) => udp.links[id].state === 'CONNECTED'), 'UDP mất liên kết');
@@ -67,7 +70,7 @@
       if (heapRef !== null && hEnd !== null) check(hEnd <= heapRef * 1.5 + 20, `heap tăng ${heapRef.toFixed(1)} → ${hEnd.toFixed(1)} MB`);
       const ok = problems.length === 0;
       out.className = ok ? 'ok' : 'bad';
-      out.textContent += `\n\n${ok ? 'ĐẠT' : 'CÓ LỖI'} — ${MINUTES} phút mô phỏng AUTO DEMO, seed ${SEED}`;
+      out.textContent += `\n\n${ok ? 'ĐẠT' : 'CÓ LỖI'} — ${MINUTES} phút mô phỏng AUTO DEMO, seed ${SEED}, tư thế ngẫu nhiên ${POSE ? 'BẬT' : 'tắt'}`;
       window.__TEST_RESULT__ = { passed: ok ? 1 : 0, failed: ok ? 0 : 1, failures: problems.map((m) => ({ name: m, error: '' })) };
     }
     setTimeout(oneMinute, 0);

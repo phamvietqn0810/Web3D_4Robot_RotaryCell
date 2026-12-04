@@ -2,6 +2,7 @@
 // Đi qua đúng chuỗi chuyển chủ hợp lệ của CellModel (không sửa owner bằng tay) — chỉ dùng khi debug/test.
 import { INFEED, OUTFEED, STATIONS } from '../config.js';
 import { OWNER, TOOL_IDS } from './cellModel.js';
+import { ZERO_POSE } from '../vision/poseModel.js';
 
 export class DebugSetup {
   /**
@@ -12,6 +13,7 @@ export class DebugSetup {
     this.model = model;
     this.table = table;
     this.outfeed = outfeed;
+    this.benchId = null;       // thân của bàn thử thị giác (xem visionBench)
   }
 
   /** Nest đang đứng ở trạm `Sn` (n = 1…4). */
@@ -19,12 +21,39 @@ export class DebugSetup {
     return this.table.nestAtStation(STATIONS.findIndex((s) => s.id === `S${n}`));
   }
 
+  /**
+   * Bàn thử thị giác (phím V): đặt một thân mới tại P1 với tư thế NGẪU NHIÊN và báo `visionTrigger` để camera chụp.
+   * Chỉ để xem ảnh/hiệu chuẩn — R1 chưa bù tư thế (Task 21) nên thân này bị dọn khi PLC bắt đầu chạy (`clearBench`).
+   * @param {{ng?:boolean}} [o] bỏ trống ⇒ OK/NG tung đồng xu 50/50
+   */
+  visionBench({ ng } = {}) {
+    const m = this.model;
+    this.clearBench();
+    const old = m.beltBodies().find((b) => Math.abs(b.x - INFEED.p1.x) < 1e-6);
+    if (old) m.debugDiscard(old.id);
+    const body = m.spawnBody(INFEED.p1.x, { pose: m.sampleBodyPose() });
+    m.setNG(body, ng === undefined ? m.lookChance(0.5) : ng);
+    this.benchId = body.id;
+    m.events.emit('visionTrigger', { id: body.id, bench: true });
+    return body;
+  }
+
+  /** Dọn thân của bàn thử thị giác nếu nó còn trên băng. */
+  clearBench() {
+    const id = this.benchId;
+    this.benchId = null;
+    const p = id && this.model.products.get(id);
+    if (p && p.owner.kind === OWNER.ON_BELT) this.model.debugDiscard(id);
+  }
+
   /** Bảo đảm có một thân (OK/NG theo `ng`) đứng tại P1 trên băng tải; trả về thân đó. */
   prepareP1(ng) {
     const m = this.model;
     let body = m.beltBodies().find((b) => Math.abs(b.x - INFEED.p1.x) < 1e-6);
-    if (!body) body = m.spawnBody(INFEED.p1.x);
-    body.isNG = ng;
+    // Thân "đặt sẵn" luôn thẳng đúng P1 danh định (job tay / Pendant dùng điểm nhà máy, không có kết quả ảnh).
+    if (!body) body = m.spawnBody(INFEED.p1.x, { pose: { ...ZERO_POSE } });
+    else body.pose = { ...ZERO_POSE };
+    m.setNG(body, ng);
     body.inspected = true;     // camera đã chấm
     return body;
   }
@@ -40,7 +69,7 @@ export class DebugSetup {
       m.debugDiscard(old);
     }
     const body = m.spawnBody();
-    body.isNG = false;
+    m.setNG(body, false);
     body.inspected = true;
     m.transfer(body.id, OWNER.IN_TOOL, { tool: this._freeTool() });
     m.transfer(body.id, OWNER.IN_NEST, { nest: j });

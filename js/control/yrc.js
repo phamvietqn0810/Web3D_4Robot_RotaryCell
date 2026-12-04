@@ -13,7 +13,7 @@ import { Interpreter, STATUS, ERR } from './inform/interpreter.js';
 import { buildMotion, sampleMotion } from './inform/motion.js';
 import { USER_MOTION } from './userMotion.js';
 import { Variables } from './inform/variables.js';
-import { buildPositions, positionToPose } from './inform/positions.js';
+import { buildPositions, positionToPose, applyVisionPlan } from './inform/positions.js';
 import { PROGRAMS } from './inform/programs/index.js';
 import { ToolModel } from './toolModel.js';
 
@@ -42,7 +42,7 @@ export class YRC {
     }
     this.in = new Array(IO_COUNT + 1).fill(false);    // chỉ số 1…8 (0 bỏ trống cho đúng cú pháp IN#(n))
     this.out = new Array(IO_COUNT + 1).fill(false);
-    this.tool = new ToolModel(robotId, cell, (o) => this.getTcpWorld(o));
+    this.tool = new ToolModel(robotId, cell, (o) => this.getTcpWorld(o), () => this.getToolYawWorld());
     this.held = false;
     this.servoOn = true;                // SERVO ON/OFF (lệnh HSES 0x83); OFF ⇒ robot đứng yên, không cho START
     this.fault = null;
@@ -304,6 +304,24 @@ export class YRC {
   getTcp() {
     const f = this.kin.fk(this.q, this._fk);
     return { x: f.x, y: f.y, z: f.z, yaw: f.yaw };
+  }
+
+  /** Yaw của đầu công tác trong Robot World (rad, CCW nhìn từ trên) = yaw BF + yaw của đế. */
+  getToolYawWorld() {
+    return this.kin.fk(this.q, this._fk).yaw + this.cfg.yawDeg * DEG;
+  }
+
+  /**
+   * (R1) PLC ghi điểm gắp / đặt động theo kết quả ảnh (CLAUDE.md §6.4.1). `null` ⇒ trả về điểm nhà máy.
+   * @param {{x_mm:number,y_mm:number,rzPick_deg:number,rzPlace_deg:number}|null} plan
+   */
+  setVisionPick(plan) {
+    if (this.id !== 'R1') return;
+    if (applyVisionPlan(this.positions, plan)) this.posVersion++;
+  }
+
+  resetVisionPick() {
+    this.setVisionPick(null);
   }
 
   /** TCP thế giới (Three, m) ghi vào `out` — không cấp phát. */

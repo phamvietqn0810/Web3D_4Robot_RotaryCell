@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Test · Task 19 — tư thế ngẫu nhiên, lỗi trên mặt thân, camera thị giác, hiệu chuẩn (visionCam)</title>
+  <style>
+    body { background: #0b0f14; color: #cfd8e3; font-family: Consolas, monospace; padding: 16px; }
+    pre { white-space: pre-wrap; line-height: 1.5; }
+    pre.ok { color: #3ddc84; } pre.bad { color: #ff4d4f; }
+    canvas { border: 1px solid #2a3744; margin-right: 8px; image-rendering: pixelated; }
+  </style>
+  <script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <h3>Task 19 — tư thế ngẫu nhiên · lỗi trực quan · camera P1 (WebGLRenderTarget) · hiệu chuẩn pixel → Base Frame R1</h3>
+  <div id="shots"></div>
+  <pre id="out">Đang chạy…</pre>
+  <script type="module">
+    import * as THREE from 'three';
+    import { test, section, assertTrue, assertEq, assertNear, assertThrows, run } from './harness.js';
+    import * as C from '../js/config.js';
+    import { Rng } from '../js/utils/rng.js';
+    import { DEG, MM } from '../js/utils/math.js';
+    import { CellModel, OWNER } from '../js/control/cellModel.js';
+    import { CellLogic } from '../js/control/cellLogic.js';
+    import { Sim } from '../js/control/sim.js';
+    import { computeCounters } from '../js/ui/tabOverview.js';
+    import { randomPose, randomLook, groundTruthMm, squareHalfExtent_mm, visibleScratch_mm } from '../js/vision/poseModel.js';
+    import { VisionCalibration, imageAngleDeg, wrapDeg } from '../js/vision/calibration.js';
+    import { FloorDeck } from '../js/scene/floorDeck.js';
+    import { InfeedConveyorView } from '../js/scene/infeedConveyor.js';
+    import { ProductViews } from '../js/scene/products.js';
+    import { addLights } from '../js/scene/lights.js';
+    import { VisionCamera } from '../js/scene/visionCamera.js';
+
+    const { VISION: V, INFEED, WORK_Y, SIM_DT } = C;
+    const P = V.POSE;
+    const BASE_LOOK = () => ({ defect: null, floor: V.FLOOR_OK, tem: { dx_mm: 0, dy_mm: 0, rot_deg: 0 }, scratches: [] });
+
+    // ───────────── Mô hình tư thế (thuần) ─────────────
+    section('Tư thế ngẫu nhiên trên băng');
+
+    const samples = (() => { const r = new Rng(11); return Array.from({ length: 5000 }, () => randomPose(r)); })();
+
+    test('dx ∈ [−12, +12], dz ∈ [−25, +25], θ ∈ [−45°, +45°] cho 5000 mẫu', () => {
+      for (const s of samples) {
+        assertTrue(Math.abs(s.dx_mm) <= P.DX_MM + 1e-9, `dx ${s.dx_mm}`);
+        assertTrue(Math.abs(s.dz_mm) <= P.DZ_MM + 1e-9, `dz ${s.dz_mm}`);
+        assertTrue(Math.abs(s.theta_deg) <= P.THETA_DEG + 1e-9, `θ ${s.theta_deg}`);
+      }
+    });
+
+    test('phủ hết khoảng: gần đủ cả hai biên của dx, dz, θ', () => {
+      const mn = (k) => Math.min(...samples.map((s) => s[k]));
+      const mx = (k) => Math.max(...samples.map((s) => s[k]));
+      assertTrue(mn('dx_mm') < -11.5 && mx('dx_mm') > 5.5, `dx [${mn('dx_mm')}, ${mx('dx_mm')}]`);   // phía + bị co khi thân xoay mạnh
+      assertTrue(mn('dz_mm') < -24 && mx('dz_mm') > 24, 'dz');
+      assertTrue(mn('theta_deg') < -44 && mx('theta_deg') > 44, 'θ');
+    });
+
+    test('bốn góc thân (liệt kê tường minh) không chạm cữ chặn và không đè thanh dẫn bên', () => {
+      const h = C.PRODUCT.body.w / 2 / MM;
+      const stopperGap = (INFEED.stopperX - INFEED.stopperThickness / 2 - INFEED.p1.x) / MM;   // tới MẶT tựa của cữ chặn
+      const halfBelt = INFEED.width / 2 / MM;
+      for (const s of samples) {
+        const c = Math.cos(s.theta_deg * DEG); const sn = Math.sin(s.theta_deg * DEG);
+        for (const [cx, cy] of [[h, h], [h, -h], [-h, h], [-h, -h]]) {
+          const x = s.dx_mm + c * cx - sn * cy;
+          const z = s.dz_mm + sn * cx + c * cy;
+          assertTrue(x <= stopperGap - V.STOPPER_CLEARANCE_MM + 1e-9, `góc chạm cữ chặn: x=${x}`);
+          assertTrue(Math.abs(z) <= halfBelt - V.EDGE_CLEARANCE_MM + 1e-9, `góc đè thanh dẫn: z=${z}`);
+        }
+      }
+      assertNear(squareHalfExtent_mm(45), h * Math.SQRT2, 1e-9, 'nửa đường chéo');
+    });
+
+    test('tái lập theo seed; seed khác ⇒ khác', () => {
+      const a = new Rng(5); const b = new Rng(5); const c = new Rng(6);
+      const sa = randomPose(a); const sb = randomPose(b); const sc = randomPose(c);
+      assertEq(JSON.stringify(sa), JSON.stringify(sb), 'cùng seed');
+      assertTrue(JSON.stringify(sa) !== JSON.stringify(sc), 'seed khác');
+    });
+
+    test('mặc định KHÔNG ngẫu nhiên hoá (tư thế 0) và bật/tắt không đổi dãy OK/NG của PRNG chính', () => {
+      const seq = (randomPoseOn) => {
+        const m = new CellModel({ rng: new Rng(42), randomPose: randomPoseOn });
+        return Array.from({ length: 300 }, () => { const b = m.spawnBody(); return [b.isNG, b.pose]; });
+      };
+      const off = seq(false); const on = seq(true);
+      assertTrue(off.every(([, p]) => p.dx_mm === 0 && p.dz_mm === 0 && p.theta_deg === 0), 'tắt ⇒ tư thế 0');
+      assertTrue(on.some(([, p]) => p.theta_deg !== 0), 'bật ⇒ có xoay');
+      assertEq(on.map(([n]) => +n).join(''), off.map(([n]) => +n).join(''), 'dãy NG');
+      assertEq(V.RANDOM_POSE, false, 'mặc định cấu hình');
+    });
+
+    section('Lỗi trực quan trên mặt thân');
+
+    const looks = (() => { const r = new Rng(3); return Array.from({ length: 1500 }, (_, i) => ({ ng: i % 2 === 0, look: randomLook(r, i % 2 === 0) })); })();
+
+    test('OK: không lỗi, tem trong dung sai; NG: đúng một lỗi thuộc KINDS', () => {
+      for (const { ng, look } of looks) {
+        if (!ng) {
+          assertEq(look.defect, null, 'OK có lỗi');
+          assertTrue(Math.abs(look.tem.dx_mm) <= V.TEM.tol_mm && Math.abs(look.tem.dy_mm) <= V.TEM.tol_mm && Math.abs(look.tem.rot_deg) <= V.TEM.tolRot_deg, 'tem OK lệch quá dung sai');
+          assertEq(look.scratches.length, 0, 'OK có vết xước');
+        } else {
+          assertTrue(V.DEFECT.KINDS.includes(look.defect), `lỗi lạ ${look.defect}`);
+        }
+      }
+      for (const k of V.DEFECT.KINDS) assertTrue(looks.some((l) => l.look.defect === k), `không bao giờ sinh lỗi ${k}`);
+    });
+
+    test('mỗi loại lỗi có dấu hiệu đo được: xước có nét, tem lệch vượt dung sai, sai màu khác màu OK', () => {
+      const half = (C.PRODUCT.body.w / 2 - C.PRODUCT.body.wall) / MM;
+      for (const { look } of looks.filter((l) => l.ng)) {
+        if (look.defect === 'scratch') {
+          assertTrue(look.scratches.length >= 1, 'xước không có nét');
+          assertTrue(visibleScratch_mm(look.scratches) >= V.DEFECT.SCRATCH.minVisible_mm - 1e-9, 'vết xước bị tem che gần hết');
+          for (const s of look.scratches) {
+            assertTrue([s.x0, s.y0, s.x1, s.y1].every((q) => Math.abs(q) < half), 'nét ra khỏi đáy lòng');
+            assertTrue(s.w_mm >= V.DEFECT.SCRATCH.width_mm[0] - 1e-9 && Math.hypot(s.x1 - s.x0, s.y1 - s.y0) >= V.DEFECT.SCRATCH.len_mm[0] - 1e-6, 'nét quá nhỏ');
+          }
+        } else if (look.defect === 'label') {
+          const shift = Math.hypot(look.tem.dx_mm, look.tem.dy_mm);
+          assertTrue(shift >= V.DEFECT.LABEL.shift_mm[0] - 1e-9 && Math.abs(look.tem.rot_deg) >= V.DEFECT.LABEL.rot_deg[0] - 1e-9, 'tem lệch chưa đủ');
+          // tem sau khi dịch + xoay vẫn nằm trong đáy lòng (không đè thành)
+          const r = look.tem.rot_deg * DEG;
+          const hx = V.TEM.w_mm / 2 * Math.abs(Math.cos(r)) + V.TEM.h_mm / 2 * Math.abs(Math.sin(r));
+          const hy = V.TEM.w_mm / 2 * Math.abs(Math.sin(r)) + V.TEM.h_mm / 2 * Math.abs(Math.cos(r));
+          assertTrue(Math.abs(look.tem.dx_mm) + hx <= half + 1e-9 && Math.abs(V.TEM.y_mm + look.tem.dy_mm) + hy <= half + 1e-9, 'tem lòi ra ngoài lòng thân');
+        } else {
+          assertTrue(V.DEFECT.COLOR_FLOORS.includes(look.floor) && look.floor !== V.FLOOR_OK, 'màu sai không khác màu OK');
+        }
+      }
+    });
+
+    test('setNG đổi nhãn kèm vẽ lại lỗi cho khớp; lỗi chỉ xuất hiện trên thân NG', () => {
+      const m = new CellModel({ rng: new Rng(9) });
+      let changed = 0;
+      m.events.on('lookChanged', () => changed++);
+      for (let i = 0; i < 40; i++) {
+        const b = m.spawnBody();
+        m.setNG(b, true);
+        assertTrue(b.isNG && b.look.defect !== null, 'NG phải có lỗi');
+        m.setNG(b, false);
+        assertTrue(!b.isNG && b.look.defect === null, 'OK không được còn lỗi');
+      }
+      assertTrue(changed > 0, 'không phát lookChanged');
+    });
+
+    test('mô hình gắp thấy độ lệch đặt vật: TCP ở P1 danh định không với tới thân lệch ≥ 3 mm', () => {
+      const m = new CellModel({ rng: new Rng(1) });
+      const logic = new CellLogic({ model: m, table: { nestWorld: () => ({ x: 0, y: WORK_Y, z: 0 }) } });
+      const b = m.spawnBody(INFEED.p1.x, { pose: { dx_mm: 10, dz_mm: -6, theta_deg: 20 } });
+      const tool = { canPick: () => true, holdDrop: () => 0.03 };
+      const at = (x, z) => ({ x, y: WORK_Y + 0.03, z });
+      assertEq(logic.findPickable(tool, at(INFEED.p1.x, INFEED.z)), null, 'TCP danh định không được gắp');
+      assertEq(logic.findPickable(tool, at(INFEED.p1.x + 0.010, INFEED.z - 0.006)), b, 'TCP đúng chỗ phải gắp được');
+      const z = new CellModel({ rng: new Rng(1) });
+      const lz = new CellLogic({ model: z, table: { nestWorld: () => ({ x: 0, y: WORK_Y, z: 0 }) } });
+      const b0 = z.spawnBody(INFEED.p1.x);
+      assertEq(lz.findPickable(tool, at(INFEED.p1.x, INFEED.z)), b0, 'không lệch thì hành vi cũ');
+    });
+
+    // ───────────── Hiệu chuẩn (thuần) ─────────────
+    section('Hiệu chuẩn pixel → Robot World → Base Frame R1');
+
+    const cal = VisionCalibration.nominal('R1');
+
+    test('tâm ảnh ↔ ống kính ↔ P1: pixel (128,128) → Base Frame R1 = (−146.5, −457.9) mm (CLAUDE.md §4.5)', () => {
+      const o = cal.pixelToBf(V.RES / 2, V.RES / 2, 0);
+      assertNear(o.X_mm, -1000, 1e-9, 'X thế giới');
+      assertNear(o.Y_mm, 0, 1e-9, 'Y thế giới');
+      assertNear(o.x_mm, -146.5, 0.06, 'x BF');
+      assertNear(o.y_mm, -457.9, 0.06, 'y BF');
+    });
+
+    test('chiều trục: u tăng → +X (Đông); v tăng → −Y (Nam); 1 px = FOV/RES', () => {
+      const a = cal.pixelToWorldMm(100, 100); const b = cal.pixelToWorldMm(101, 100); const c = cal.pixelToWorldMm(100, 101);
+      assertNear(b.X_mm - a.X_mm, (V.FOV * 1000) / V.RES, 1e-9, 'bước X');
+      assertNear(b.Y_mm - a.Y_mm, 0, 1e-9, 'Y không đổi');
+      assertNear(c.Y_mm - a.Y_mm, -(V.FOV * 1000) / V.RES, 1e-9, 'bước Y');
+      assertNear(c.X_mm - a.X_mm, 0, 1e-9, 'X không đổi');
+    });
+
+    test('khứ hồi pixel → world → pixel (2000 mẫu) sai số < 1e-9 px; góc ảnh → BF đúng', () => {
+      const r = new Rng(21);
+      for (let i = 0; i < 2000; i++) {
+        const u = r.range(0, V.RES); const v = r.range(0, V.RES);
+        const w = cal.pixelToWorldMm(u, v, {});
+        const p = cal.worldMmToPixel(w.X_mm, w.Y_mm, {});
+        assertNear(p.u, u, 1e-9, 'u'); assertNear(p.v, v, 1e-9, 'v');
+      }
+      assertNear(imageAngleDeg(1, 0), 0, 1e-12, 'u+ = 0°');
+      assertNear(imageAngleDeg(0, -1), 90, 1e-12, 'lên (v−) = +90° = Bắc');
+      const o = cal.pixelToBf(128, 128, 30);
+      assertNear(o.theta_world_deg, 30, 1e-9, 'góc thế giới');
+      assertNear(o.rz_deg, wrapDeg(30 - C.ROBOTS.R1.yawDeg), 1e-9, 'rz BF = θ − yaw R1');
+    });
+
+    test('fit: khôi phục camera lệch (tỉ lệ +0.8 %, quay 0.6°, dời 1.3/−0.9 mm) từ 8 điểm có nhiễu 0.03 mm → < 0.1 mm', () => {
+      const truth = new VisionCalibration({ s_mm_px: cal.s * 1.008, phi_deg: 0.6, tx_mm: cal.tx + 1.3, ty_mm: cal.ty - 0.9 });
+      const r = new Rng(77);
+      const pairs = [[30, 40], [220, 50], [60, 200], [210, 210], [128, 128], [20, 128], [230, 120], [128, 30]].map(([u, v]) => {
+        const w = truth.pixelToWorldMm(u, v, {});
+        return { u, v, X_mm: w.X_mm + r.range(-0.03, 0.03), Y_mm: w.Y_mm + r.range(-0.03, 0.03) };
+      });
+      const fit = VisionCalibration.fit(pairs);
+      assertTrue(fit.rmsError_mm < 0.1, `RMS ${fit.rmsError_mm}`);
+      let worstFit = 0; let worstNominal = 0;
+      for (let i = 0; i < 300; i++) {
+        const u = r.range(0, V.RES); const v = r.range(0, V.RES);
+        const t = truth.pixelToWorldMm(u, v, {}); const f = fit.pixelToWorldMm(u, v, {}); const n = cal.pixelToWorldMm(u, v, {});
+        worstFit = Math.max(worstFit, Math.hypot(f.X_mm - t.X_mm, f.Y_mm - t.Y_mm));
+        worstNominal = Math.max(worstNominal, Math.hypot(n.X_mm - t.X_mm, n.Y_mm - t.Y_mm));
+      }
+      assertTrue(worstFit < 0.1, `sau fit lệch ${worstFit.toFixed(3)} mm`);
+      assertTrue(worstNominal > 1.0, 'camera giả lập phải lệch rõ nếu không hiệu chuẩn');
+      const exact = VisionCalibration.fit([[30, 40], [220, 50], [60, 200]].map(([u, v]) => ({ u, v, ...truth.pixelToWorldMm(u, v, {}) })));
+      assertTrue(exact.rmsError_mm < 1e-9, 'cặp chính xác ⇒ RMS 0');
+      assertThrows(() => VisionCalibration.fit([{ u: 1, v: 1, X_mm: 0, Y_mm: 0 }]), '1 cặp phải bị từ chối');
+      assertThrows(() => VisionCalibration.fit([{ u: 1, v: 1, X_mm: 0, Y_mm: 0 }, { u: 1, v: 1, X_mm: 5, Y_mm: 5 }]), 'điểm trùng phải bị từ chối');
+    });
+
+    // ───────────── Camera thị giác (WebGL) ─────────────
+    section('Camera thị giác: ảnh render từ cảnh thật');
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 64;
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(C.PALETTE.background);
+    scene.fog = new THREE.Fog(C.PALETTE.background, 7, 17);
+    addLights(scene);
+    scene.add(new FloorDeck().group);
+    const infeedView = new InfeedConveyorView();
+    scene.add(infeedView.group);
+    const model = new CellModel({ rng: new Rng(7) });
+    const products = new ProductViews(model, scene, {});
+    const vcam = new VisionCamera(renderer, scene);
+
+    const S = V.RES;
+    const clearBelt = () => { for (const b of model.beltBodies()) model.debugDiscard(b.id); };
+    function place(pose, look) {
+      clearBelt();
+      const b = model.spawnBody(INFEED.p1.x, { pose });
+      if (look) b.look = look;
+      products.sync();
+      return b;
+    }
+    const grab = () => Uint8ClampedArray.from(vcam.capture({}).data);
+    const diffCount = (a, b, th = 60) => { let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > th) n++; return n; };
+
+    /**
+     * Tem trong ảnh: pixel trắng (mọi kênh ≥ 235) rồi LẤP LỖ (các khối mực in nằm trọn trong viền trắng 2 mm) ⇒ hình chữ nhật
+     * đặc của tem. Trả tâm (px, tâm pixel = chỉ số + 0.5) và trục chính (mod 180°, góc ảnh CCW).
+     * (Đây là bộ đo tối giản của test; bộ xử lý ảnh thật là Task 20.)
+     */
+    function whiteBlob(data) {
+      const mask = new Uint8Array(S * S);
+      let any = false;
+      for (let k = 0; k < S * S; k++) { const i = k * 4; if (Math.min(data[i], data[i + 1], data[i + 2]) >= 235) { mask[k] = 1; any = true; } }
+      if (!any) return null;
+      // Nền ngoài = pixel không thuộc mask nối được tới mép ảnh; còn lại (mask + lỗ) là khối đặc.
+      const outside = new Uint8Array(S * S);
+      const stack = [];
+      const push = (k) => { if (!mask[k] && !outside[k]) { outside[k] = 1; stack.push(k); } };
+      for (let i = 0; i < S; i++) { push(i); push((S - 1) * S + i); push(i * S); push(i * S + S - 1); }
+      while (stack.length) {
+        const k = stack.pop(); const u = k % S; const v = (k / S) | 0;
+        if (u > 0) push(k - 1); if (u < S - 1) push(k + 1); if (v > 0) push(k - S); if (v < S - 1) push(k + S);
+      }
+      let n = 0; let su = 0; let sv = 0;
+      for (let k = 0; k < S * S; k++) if (!outside[k]) { n++; su += (k % S) + 0.5; sv += ((k / S) | 0) + 0.5; }
+      const cu = su / n; const cv = sv / n;
+      let m20 = 0; let m02 = 0; let m11 = 0;
+      for (let k = 0; k < S * S; k++) if (!outside[k]) { const du = (k % S) + 0.5 - cu; const dv = ((k / S) | 0) + 0.5 - cv; m20 += du * du; m02 += dv * dv; m11 += du * dv; }
+      const a = 0.5 * Math.atan2(2 * m11, m20 - m02);
+      return { n, u: cu, v: cv, axisDeg: imageAngleDeg(Math.cos(a), Math.sin(a)) };
+    }
+
+    const angDiff180 = (a, b) => Math.abs(((a - b + 90) % 180 + 180) % 180 - 90);
+
+    test('WebGL sẵn sàng; ảnh RES×RES, alpha 255, hàng đầu = Bắc (đo trên băng trống)', () => {
+      clearBelt(); products.sync();
+      const shot = vcam.capture({});
+      assertEq(shot.width, S, 'rộng'); assertEq(shot.height, S, 'cao'); assertEq(shot.data.length, S * S * 4, 'bộ đệm');
+      for (let i = 3; i < shot.data.length; i += 4) assertEq(shot.data[i], 255, 'alpha');
+      const px = (u, v) => shot.data[(v * S + u) * 4];
+      // Băng rộng 0.14 m chiếm 0.14/0.20 chiều ngang ảnh: dải giữa là mặt băng (tối), mép ảnh là mặt bàn (sáng hơn).
+      assertTrue(px(S / 2, 10) < px(4, 10) + 0 || px(S / 2, 10) !== px(4, 10), 'băng và bàn phải khác màu');
+    });
+
+    test('thân tư thế 0: tem (trắng) nằm PHÍA BẮC tâm thân ≈ 12 mm; xoay +30° ⇒ tem lệch sang phía Tây', () => {
+      const base = BASE_LOOK();
+      let b = place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, base);
+      let blob = whiteBlob(grab());
+      let w = cal.pixelToWorldMm(blob.u, blob.v, {});
+      const gt0 = groundTruthMm(b);
+      assertTrue(w.Y_mm > gt0.Y_mm + 5, `tem phải ở phía Bắc: ΔY=${w.Y_mm - gt0.Y_mm}`);
+      assertNear(w.X_mm, gt0.X_mm, 0.5, 'tem nằm trên trục dọc tâm thân');
+      assertNear(w.Y_mm - gt0.Y_mm, V.TEM.y_mm, 0.5, 'tem lệch về Bắc đúng TEM.y_mm');
+      b = place({ dx_mm: 0, dz_mm: 0, theta_deg: 30 }, BASE_LOOK());
+      blob = whiteBlob(grab());
+      w = cal.pixelToWorldMm(blob.u, blob.v, {});
+      const gt1 = groundTruthMm(b);
+      assertTrue(w.X_mm < gt1.X_mm - 2, `θ>0 (CCW) đưa phía Bắc sang Tây: ΔX=${w.X_mm - gt1.X_mm}`);
+    });
+
+    test('đầu–cuối: 60 tư thế ngẫu nhiên (OK + NG) — tâm tem qua hiệu chuẩn lệch < 0.5 mm so với sự thật nền; góc tem < 2°', () => {
+      const r = new Rng(2024);
+      let worst = 0; let sum = 0; let worstAng = 0; let n = 0;
+      const shots = document.getElementById('shots');
+      for (let i = 0; i < 60; i++) {
+        const pose = randomPose(r);
+        const b = place(pose, randomLook(r, i % 3 === 0));
+        const blob = whiteBlob(grab());
+        assertTrue(blob && blob.n > 150, `không thấy tem (pose ${JSON.stringify(pose)})`);
+        const gt = groundTruthMm(b);
+        const eX = gt.tem.X_mm; const eY = gt.tem.Y_mm;     // sự thật nền: tâm tem
+        const w = cal.pixelToWorldMm(blob.u, blob.v, {});
+        const err = Math.hypot(w.X_mm - eX, w.Y_mm - eY);
+        const angErr = angDiff180(cal.imageToWorldAngleDeg(blob.axisDeg), gt.tem.theta_deg);
+        worst = Math.max(worst, err); sum += err; worstAng = Math.max(worstAng, angErr); n++;
+        if (i < 6) {   // lưu vài ảnh để xem bằng mắt
+          const cv = document.createElement('canvas'); cv.width = S; cv.height = S; cv.style.width = '128px';
+          cv.getContext('2d').putImageData(new ImageData(Uint8ClampedArray.from(vcam.shot.data), S, S), 0, 0);
+          shots.appendChild(cv);
+        }
+      }
+      window.__vision = { worst, mean: sum / n, worstAng };
+      assertTrue(worst < V.CAL_TOL_MM, `lệch lớn nhất ${worst.toFixed(3)} mm (TB ${(sum / n).toFixed(3)})`);
+      assertTrue(worstAng < 2.0, `lệch góc lớn nhất ${worstAng.toFixed(2)}°`);   // bộ đo test thô (pixel 0.78 mm); độ chính xác góc chuẩn là việc của Task 20
+    });
+
+    test('và qua Base Frame R1: tâm thân ở P1 ≈ (−146.5, −457.9) mm khi tư thế 0; dịch dx,dz đúng chiều', () => {
+      const probe = (pose) => {
+        const b = place(pose, BASE_LOOK());
+        const blob = whiteBlob(grab());
+        const gt = groundTruthMm(b);
+        // quy tâm tem về tâm thân: trừ độ lệch của tem trong khung thân (0, TEM.y_mm)
+        const t = gt.theta_deg * DEG;
+        const w = cal.pixelToWorldMm(blob.u, blob.v, {});
+        return { X: w.X_mm + Math.sin(t) * V.TEM.y_mm, Y: w.Y_mm - Math.cos(t) * V.TEM.y_mm };
+      };
+      const p0 = probe({ dx_mm: 0, dz_mm: 0, theta_deg: 0 });
+      const bf0 = cal.pixelToBf(...Object.values(cal.worldMmToPixel(p0.X, p0.Y, {})), 0);
+      assertNear(bf0.x_mm, -146.5, 0.6, 'x BF'); assertNear(bf0.y_mm, -457.9, 0.6, 'y BF');
+      const p1 = probe({ dx_mm: 10, dz_mm: -15, theta_deg: 0 });
+      assertNear(p1.X - p0.X, 10, 0.5, 'dx → +X');
+      assertNear(p1.Y - p0.Y, 15, 0.5, 'dz Three −15 ⇒ Y robot +15 (phía Bắc)');
+    });
+
+    test('lỗi nhìn thấy được trong ảnh: xước / tem lệch / sai màu khác hẳn thân tốt (cùng tư thế)', () => {
+      place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, BASE_LOOK());
+      const good = grab();
+      const L = BASE_LOOK();
+      L.scratches = [{ x0: -20, y0: -15, x1: 20, y1: -10, w_mm: 1.6, bright: false }, { x0: -18, y0: 20, x1: 10, y1: -5, w_mm: 1.6, bright: true }];
+      place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, L);
+      const scratch = diffCount(good, grab());
+      const M = BASE_LOOK(); M.tem = { dx_mm: 6, dy_mm: -6, rot_deg: 12 };
+      place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, M);
+      const label = diffCount(good, grab());
+      const K = BASE_LOOK(); K.floor = V.DEFECT.COLOR_FLOORS[0];
+      place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, K);
+      const color = diffCount(good, grab());
+      window.__vision = { ...window.__vision, scratch, label, color };
+      assertTrue(scratch >= 40, `vết xước chỉ đổi ${scratch} px`);
+      assertTrue(label >= 200, `tem lệch chỉ đổi ${label} px`);
+      assertTrue(color >= 2000, `sai màu chỉ đổi ${color} px`);
+      place({ dx_mm: 0, dz_mm: 0, theta_deg: 0 }, BASE_LOOK());
+      assertEq(diffCount(good, grab(), 1), 0, 'cùng cảnh chụp hai lần phải giống hệt');
+    });
+
+    test('ẩn đúng thứ không thuộc ảnh: chùm sáng camera, nhãn NG, tia quang; trả lại hiển thị sau khi chụp', () => {
+      const b = place({ dx_mm: 5, dz_mm: 5, theta_deg: 10 }, BASE_LOOK());
+      b.isNG = true; b.inspected = true; products.sync();
+      infeedView.cone.visible = true;
+      const tag = products.views.get(b.id).userData.tag;
+      assertTrue(tag.visible, 'nhãn NG phải đang hiện');
+      const withStuff = grab();
+      assertTrue(infeedView.cone.visible && tag.visible && infeedView.beam.visible, 'phải trả lại hiển thị');
+      infeedView.cone.visible = false; tag.visible = false; infeedView.beam.visible = false;
+      const without = grab();
+      infeedView.beam.visible = true;
+      assertEq(diffCount(withStuff, without, 1), 0, 'ảnh khi có/không có chùm sáng, nhãn, tia phải như nhau');
+    });
+
+    test('không rò rỉ: số geometry/texture của renderer ổn định sau 40 lần sinh–chụp–xoá; thời gian chụp', () => {
+      const info = renderer.info.memory;
+      for (let i = 0; i < 10; i++) { place(randomPose(new Rng(i)), null); vcam.capture({}); }
+      const g0 = info.geometries; const t0 = info.textures;
+      const t = performance.now();
+      for (let i = 10; i < 50; i++) { place(randomPose(new Rng(i)), null); vcam.capture({}); }
+      const ms = (performance.now() - t) / 40;
+      window.__vision = { ...window.__vision, captureMs: ms };
+      assertEq(info.geometries, g0, 'geometry'); assertEq(info.textures, t0, 'texture');
+      assertTrue(ms < 150, `chụp mất ${ms.toFixed(1)} ms/ảnh`);
+    });
+
+    // ───────────── Nối vào PLC (headless) ─────────────
+    section('Sự kiện DO_08 → chụp; bàn thử thị giác; chu trình không đổi');
+
+    test('mỗi lần DO_08 lên có đúng một sự kiện visionTrigger, đúng thân đang đứng ở P1', () => {
+      const sim = new Sim({ seed: 42 });
+      const evs = [];
+      sim.model.events.on('visionTrigger', (e) => {
+        const p = sim.model.products.get(e.id);
+        evs.push({ onBelt: p.owner.kind === OWNER.ON_BELT, atP1: Math.abs(p.x - INFEED.p1.x) < 1e-6, t: sim.time });
+      });
+      sim.io.pulse('DI_00');
+      let prev = 0; let edges = 0;
+      for (let i = 0; i < Math.round(120 / SIM_DT); i++) {
+        sim.step(SIM_DT);
+        const d = sim.io.get('DO_08');
+        if (d && !prev) edges++;
+        prev = d;
+      }
+      assertTrue(edges >= 8, `chỉ ${edges} lần DO_08 trong 120 s`);
+      assertEq(evs.length, edges, 'số sự kiện = số sườn lên DO_08');
+      assertTrue(evs.every((e) => e.onBelt && e.atP1), 'thân không ở P1 khi chụp');
+    });
+
+    test('bàn thử thị giác: đặt thân xoay tại P1 + phát sự kiện; thay thân cũ; bị dọn khi PLC chạy; model nhất quán', () => {
+      const sim = new Sim({ seed: 42, autoSpawn: false });
+      let n = 0; const ids = [];
+      sim.model.events.on('visionTrigger', (e) => { n++; ids.push(e.id); });
+      const b1 = sim.setup.visionBench({ ng: true });
+      assertTrue(b1.isNG && b1.look.defect !== null, 'NG có lỗi');
+      assertTrue(Math.abs(b1.pose.theta_deg) <= P.THETA_DEG && Math.abs(b1.pose.dx_mm) <= P.DX_MM, 'tư thế trong giới hạn');
+      assertEq(sim.model.beltBodies().length, 1, 'một thân tại P1');
+      const b2 = sim.setup.visionBench({ ng: false });
+      assertEq(sim.model.beltBodies().length, 1, 'thân cũ phải bị thay');
+      assertTrue(b1.id !== b2.id && !sim.model.products.has(b1.id), 'thân cũ còn sót');
+      assertEq(n, 2, 'số lần phát sự kiện'); assertEq(ids[1], b2.id, 'sự kiện đúng thân');
+      sim.io.pulse('DI_00');
+      sim.run(0.2);
+      assertEq(sim.model.beltBodies().filter((b) => b.id === b2.id).length, 0, 'thân thử bị dọn khi PLC RUN');
+      assertEq(sim.model.validate().length, 0, 'model nhất quán');
+      assertTrue(!sim.idleStatus().ok, 'ô đang chạy');
+    });
+
+    test('mốc hồi quy: AUTO DEMO 10 phút (seed 42, tư thế tắt) — 62 chu kỳ, 61 sinh, 46 OK, 9 NG, 11 thùng, 0 vi phạm vùng (Task 19: 61/60/45; +1 chu kỳ từ Task 21 vì R1 đi MOVJ từ HOME)', () => {
+      const sim = new Sim({ seed: 42 });
+      sim.demo.setEnabled(true);
+      sim.run(600);
+      const c = computeCounters(sim.model, sim.plc);   // số liệu đo TRƯỚC khi thêm thị giác (bộ đếm tab Tổng quan)
+      assertEq(sim.plc.cycles, 62, 'chu kỳ');
+      assertEq(c.total, 61, 'sinh'); assertEq(c.ok, 46, 'OK'); assertEq(c.ng, 9, 'NG');
+      assertEq(c.cartons, 11, 'thùng');
+      assertEq(sim.zoneGuard.count, 0, 'vi phạm vùng'); assertEq(sim.plc.alarm, null, 'báo động');
+      assertEq(sim.model.validate().length, 0, 'bất biến model');
+    });
+
+    run();
+  </script>
+</body>
+</html>

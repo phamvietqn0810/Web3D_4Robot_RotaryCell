@@ -2,6 +2,7 @@
 //   R1: thân đã được camera chấm đang đứng tại P1 (NG → thùng phế; OK cần nest Ô1 trống)
 //   R2: thân trần (chưa nắp) ở Ô2 · R3: thân + nắp chưa siết ở Ô3 · R4: thành phẩm đã siết ở Ô4 và có ô thùng trống tại C4
 import { INFEED, STATIONS } from '../config.js';
+import { verdictNG } from './cellModel.js';
 
 /** Thân đang đứng đúng tại P1 trên băng tải vào (hoặc null). */
 export function leadAtP1(model) {
@@ -34,7 +35,8 @@ export function computeWork(model, table, outfeed) {
   return {
     lead,
     carton,
-    R1: { work: !!lead && lead.inspected && (lead.isNG || nest1Empty), ng: !!lead && lead.isNG, slot: 0 },
+    // NG = KẾT LUẬN của camera (CLAUDE.md §5.9), không phải cờ sự thật.
+    R1: { work: !!lead && lead.inspected && (verdictNG(lead) || nest1Empty), ng: !!lead && verdictNG(lead), slot: 0 },
     R2: { work: !!b2 && !b2.lidId, ng: false, slot: 0 },
     R3: { work: !!b3 && !!b3.lidId && !b3.screwed, ng: false, slot: 0 },
     R4: { work: !!b4 && !!b4.lidId && b4.screwed && cartonOpen, ng: false, slot: carton ? carton.count : 0, pending: !!b4 && !!b4.lidId && b4.screwed },

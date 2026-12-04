@@ -200,6 +200,9 @@ export class PLC {
     if (f.R4.pending && !f.R4.work) { this.blockReason = 'WAIT_CARTON'; return; }
     this.blockReason = null;
     this.flags = f;
+    // Điểm gắp / đặt động của R1 theo kết quả ảnh (CLAUDE.md §6.4.1); không có kết quả ảnh ⇒ điểm nhà máy.
+    const vision = f.lead && f.lead.vision;
+    this.yrcs.R1.setVisionPick(vision && vision.plan && vision.plan.ok ? vision.plan : null);
     for (const [i, id] of ROBOT_IDS.entries()) {
       const y = this.yrcs[id];
       y.in[2] = f[id].work;
@@ -213,6 +216,7 @@ export class PLC {
 
   _endCycle() {
     this.cycles++;
+    this.yrcs.R1.resetVisionPick();           // hết chu kỳ: điểm động về giá trị nhà máy (R/T/Y/U, sandbox dùng điểm danh định)
     this.cycleTimes.push(this.time - this._cycleStart);
     this._cycleStart = this.time;
     this.phase = PHASE.SETUP;
@@ -229,7 +233,8 @@ export class PLC {
     io.set('DO_00', beltOn);
     this.infeed.running = beltOn;
     // Camera: thân dừng tại P1 chưa chấm → trigger DO_08, kết quả sau T_VISION (DI_10).
-    if (run && io.get('DI_11') === 1 && !this.infeed.visionBusy) {
+    // Chỉ chụp khi R1 ở HOME: cánh tay đang lùi khỏi P1 sẽ che ống kính (HOME nằm ngoài vùng nhìn của camera).
+    if (run && io.get('DI_11') === 1 && !this.infeed.visionBusy && this.yrcs.R1.isHome()) {
       const lead = leadAtP1(this.model);
       if (lead && !lead.inspected) this.infeed.startInspection();
     }

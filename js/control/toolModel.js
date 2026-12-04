@@ -2,7 +2,8 @@
 // Giữ vật chỉ khi OT#(1) bật VÀ TCP cách điểm giữ chuẩn ≤ pickTol; tắt OT#(1) ⇒ thả, snap vào Receptacle (≤ snapRadius).
 // View (robots/tools/*) chỉ đọc `out1/out2/gap/held`; vật đang giữ được ProductViews gắn vào điểm giữ của robot.
 import { PRODUCT, TOOLING, ROBOT_IDS } from '../config.js';
-import { OWNER } from './cellModel.js';
+import { OWNER, verdictNG } from './cellModel.js';
+import { beltPose } from '../vision/poseModel.js';
 import { EventBus } from '../utils/eventBus.js';
 
 /** Loại tool theo robot. */
@@ -23,12 +24,13 @@ export class ToolModel {
    * @param {import('./cellLogic.js').CellLogic} cell
    * @param {(out:{x:number,y:number,z:number})=>object} tcpFn ghi toạ độ TCP thế giới vào `out`
    */
-  constructor(robotId, cell, tcpFn) {
+  constructor(robotId, cell, tcpFn, yawFn = () => 0) {
     if (!ROBOT_IDS.includes(robotId)) throw new Error(`Robot không tồn tại: ${robotId}`);
     this.id = robotId;
     this.kind = TOOL_KIND[robotId];
     this.cell = cell;
     this.tcpFn = tcpFn;
+    this.yawFn = yawFn;                      // () => yaw đầu công tác trong Robot World (rad)
     this.out1 = false;                       // OT#(1): hút / kẹp
     this.out2 = false;                       // OT#(2): vít / laser
     this.gap = TOOLING.fingerOpen;           // m — khe 2 ngón (chỉ kẹp)
@@ -36,6 +38,7 @@ export class ToolModel {
     this.lastSnap = 0;                       // m — khoảng dịch của lần thả gần nhất (vật → toạ độ chuẩn)
     this.events = new EventBus();            // 'grabbed', 'released', 'dropFault'
     this._tcp = { x: 0, y: 0, z: 0 };
+    this._pose = { x: 0, z: 0, yaw: 0 };
     this._screwT = 0;
   }
 
@@ -92,7 +95,10 @@ export class ToolModel {
     const tcp = this.tcpFn(this._tcp);
     const p = this.cell.findPickable(this, tcp);
     if (!p) return;
+    // Thân gắp từ băng: nhớ nó lệch yaw bao nhiêu so với đầu hút (View vẽ đúng, và nắn thẳng khi đặt).
+    const gripYaw = p.owner.kind === OWNER.ON_BELT ? beltPose(p, this._pose).yaw - this.yawFn() : 0;
     this.cell.model.transfer(p.id, OWNER.IN_TOOL, { tool: this.id });
+    p.gripYaw = Math.abs(gripYaw) < 1e-9 ? 0 : Math.atan2(Math.sin(gripYaw), Math.cos(gripYaw));
     this.held = p;
     this.events.emit('grabbed', { id: p.id });
   }
@@ -101,12 +107,13 @@ export class ToolModel {
   _release() {
     const p = this.held;
     this.held = null;
+    p.gripYaw = 0;
     const tcp = this.tcpFn(this._tcp);
     const origin = { x: tcp.x, y: tcp.y - holdDrop(p), z: tcp.z };
     const rec = this.cell.findReceptacle(p, origin);
     if (!rec) {
       // chụp thông tin TRƯỚC khi loại vật: gỡ khỏi model làm mất liên kết thân–nắp
-      const info = { id: p.id, kind: p.kind, isNG: !!p.isNG, hasLid: !!p.lidId };
+      const info = { id: p.id, kind: p.kind, isNG: !!verdictNG(p), hasLid: !!p.lidId };
       this.cell.discard(p);
       this.events.emit('dropFault', info);
       return;

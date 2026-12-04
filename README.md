@@ -77,6 +77,7 @@ Mọi nút chỉ **đặt tín hiệu I/O** của PLC, giống thao tác thật:
 | `R` `T` `Y` `U` | Chạy tay một chu trình job R1 / R2 / R3 / R4 (khi PLC IDLE) |
 | `G` | Chạy tay cả 4 job |
 | `Shift` + `1…4` | Đặt sẵn vật tại trạm S1…S4 để thử từng robot |
+| `V` | Mở **Vision Monitor** và chụp thử: một thân tư thế ngẫu nhiên tại P1 (chỉ khi PLC `IDLE`) |
 | `Z` | Bật/tắt vùng AABB, trục và marker TCP |
 | `D` | Bật/tắt bảng debug |
 | `P` | Mở / đóng Teach Pendant (đóng = gạt về REMOTE) |
@@ -236,12 +237,47 @@ Luồng vật: băng tải vào → camera chấm → **R1** hút thân lên **�
 
 Các vùng làm việc của 4 robot không giao nhau; `zoneGuard` kiểm TCP mỗi bước mô phỏng, vi phạm sẽ báo `ZONE VIOLATION` và chốt E-STOP.
 
+## 6A. Thị giác máy & Vision AI tại trạm P1 (Giai đoạn 3)
+
+**Vào / ra.** Đầu vào: ảnh 256 × 256 do **camera ảo trực giao** (đặt dưới ống kính phía trên P1) chụp từ chính cảnh 3D, 0.78 mm/pixel. Đầu ra cho PLC: kết luận **OK / NG** (kèm loại lỗi và độ tin cậy) và **tâm + góc** của thân trong Base Frame R1.
+
+**Luồng mỗi chu kỳ.** Thân dừng ở P1 (`DI_11`) và R1 đã về HOME (cánh tay không che ống kính) → PLC bật `DO_08` → View chụp ảnh → **trừ nền → tìm blob → Image Moments (tâm + góc θ) → cắt ROI 96 × 96 xoay thẳng → phân loại** → sau `T_VISION` (0.8 s mô phỏng) và khi đã có kết quả, `DI_10` lên, `IN#(3)` của R1 = kết luận NG của camera. PLC ghi **điểm gắp động** `P090–P092` (và yaw đặt `P093–P095`) cho R1 từ kết quả ảnh; job R1 dùng các điểm này. R1 gắp **đúng tư thế** (thân lệch ±12 / ±25 mm, xoay ±45°), rồi **nắn thẳng** khi đặt vào Ô1; thân kết luận NG đi thùng phế.
+
+- **Tư thế ngẫu nhiên** của thân trên băng tải vào **bật mặc định** trong ứng dụng (`?pose=0` hoặc tắt công tắc để quay về thân đặt thẳng). Thân đặt tay (R/T/Y/U, Shift+1…4, Pendant) luôn thẳng.
+- **Lỗi nhìn thấy được** trên mặt thân NG: vết xước, tem dán lệch, đáy sai màu. Thân có tem định hướng để biết hướng trên cả 360°.
+- **Gắp xoay:** thân vuông đối xứng 90° nên với θ lớn R1 gắp ở `θ − 90°` (để khớp J4 không chạm ±200°) và đặt với yaw bù lại — thân vẫn vào nest ngay ngắn.
+- **Camera nhận nhầm không làm kẹt PLC:** thân NG bị kết luận OK ("bỏ sót") đi tiếp như thân OK; thân OK bị kết luận NG ("loại nhầm") vào thùng phế; cả hai được đếm riêng.
+
+### Vision Monitor (PIP)
+Cửa sổ nổi ở góc phải trên vùng 3D (mở bằng phím `V`; nút ▾ thu gọn / ▸ mở rộng, ✕ đóng). Tự cập nhật mỗi lần P1 chụp ảnh.
+
+| Phần tử | Tác dụng |
+|---|---|
+| **Ảnh gốc / Mặt nạ / Kết quả AI** | ba chế độ xem: ảnh camera · mặt nạ nhị phân của thân sau trừ nền · ảnh kèm khung xoay (đỏ = NG, xanh lá = OK), tâm, hướng +y của thân và nhãn lớp |
+| Dòng kết luận | lớp (`OK`, `NG_SCRATCH`, `NG_MISALIGN`, `NG_COLOR`) + độ tin cậy |
+| Dòng số liệu | tâm `(x, y)` mm và θ trong Base Frame R1 · yaw gắp / đặt, k, J4 dự đoán · thời gian xử lý (ms thật) và chế độ · điểm lỗi (≥ 1 = NG) |
+| Độ chính xác | đã chấm · đúng · **bỏ sót** · **loại nhầm** (so kết luận với sự thật nền của mô phỏng) |
+| **Chụp nền** | `Get Background`: lưu ảnh băng trống làm nền (chỉ khi `IDLE` và không còn thân trong vùng nhìn). Ảnh nền đầu tiên được chụp lúc khởi động |
+| **Chụp thử (V)** | đặt một thân tư thế ngẫu nhiên tại P1 và chụp (chỉ khi `IDLE`; thân thử bị dọn khi START) |
+| **Tư thế ngẫu nhiên** | bật / tắt cho các thân sinh **sau đó** (thân đang trên băng giữ nguyên) |
+
+Nhãn `ẢNH` / `ORACLE` ở tiêu đề: `ẢNH` = kết quả từ pixel (ứng dụng); `ORACLE` chỉ có khi chạy headless (không có camera): kết luận lấy từ sự thật nền để kiểm mô hình điều khiển.
+
+### Vision AI: ONNX tuỳ chọn
+Bộ phân loại mặc định là **đặc trưng ảnh bằng JS thuần** (màu đáy theo HSV, vết xước theo lệch độ sáng, vị trí/góc tem) — không cần mạng. Có thể gắn mô hình ONNX của bạn (`onnxruntime-web` nạp từ CDN bằng `import()` động): đầu vào `[1,3,64,64]` float32 ∈ [0,1] (cắt giữa ROI đã xoay thẳng), đầu ra 4 logit theo thứ tự `OK, NG_SCRATCH, NG_MISALIGN, NG_COLOR`; gọi `sim.vision.cls.enableOnnx({ modelUrl })`. Mọi lỗi (offline, thiếu mô hình…) tự về JS thuần. **Chưa có mô hình `.onnx` đi kèm** — đường ONNX mới được kiểm bằng runtime giả.
+
+### Giới hạn
+- Ảnh là **ảnh mô phỏng** từ cảnh 3D, ánh sáng cố định và lỗi do bộ sinh tạo ra: kết quả phân loại ~100 % ở đây **không** nói gì về camera thật; ngưỡng ở `config.js → VISION.CLASSIFY` phải hiệu chỉnh lại trên ảnh thật.
+- R1 chưa gắp thân nghiêng hơn ±45° hay thân không vuông; thân không thấy trong ảnh sau 3 lần chụp bị dọn (báo trong bộ đếm).
+- Job R1 do người dùng triển khai (Pendant) phải tự xử lý tư thế (dùng `P090–P095`), nếu không ô chạy khô sẽ không đạt khi tư thế ngẫu nhiên đang bật.
+
 ## 7. Tham số URL
 
 | Tham số | Tác dụng |
 |---|---|
 | `?debug=1` | Hiện trục, vùng AABB, marker đích/TCP, bảng số liệu (FPS, draw call, I/O…) và `window.__cell` để truy cập mô hình từ console |
 | `?seed=N` | Đặt seed PRNG (tái lập được chuỗi OK/NG); mặc định 42 |
+| `?pose=0` | Tắt tư thế ngẫu nhiên của thân trên băng tải (mặc định BẬT) — để đối chiếu với thân đặt thẳng |
 
 Ví dụ: `http://localhost:8080/index.html?debug=1&seed=7`.
 
@@ -251,10 +287,11 @@ Mở qua máy chủ như trên:
 
 | Trang | Nội dung |
 |---|---|
-| `/tests/all.html` | **Hồi quy toàn bộ**: chạy tuần tự 18 trang (10 bộ Giai đoạn 1, 7 trang Giai đoạn 2, `panel`), báo `passed/failed` |
+| `/tests/all.html` | **Hồi quy toàn bộ**: chạy tuần tự 21 trang (10 bộ Giai đoạn 1, 7 trang Giai đoạn 2, `panel`, 3 trang Giai đoạn 3), báo `passed/failed` |
+| `/tests/visionCam.html` `vision` `visionCell` | Giai đoạn 3: tư thế ngẫu nhiên + camera + hiệu chuẩn · xử lý ảnh + phân loại (ma trận nhầm lẫn) · PLC + R1 gắp bù tư thế + Vision Monitor |
 | `/tests/theory.html` `source` `inform2` `frames` `pendant` `teach` `play` | 7 trang Giai đoạn 2: tab Nguyên lý, Mã nguồn, INFORM mở rộng, khung toạ độ, Pendant, dạy & soạn job, TEST / PLAY / xem trước / triển khai |
 | `/tests/panel.html` | Thu gọn / mở rộng panel SCADA |
-| `/tests/soak.html?minutes=120` | Soak AUTO DEMO headless (mặc định 30 phút mô phỏng): vùng, bảo toàn vật, tỷ lệ NG, cấu trúc dữ liệu không phình |
+| `/tests/soak.html?minutes=120` | Soak AUTO DEMO headless (mặc định 30 phút mô phỏng, tư thế ngẫu nhiên BẬT; `&pose=0` để tắt): vùng, bảo toàn vật, tỷ lệ NG, không nhận nhầm, cấu trúc dữ liệu không phình |
 | `/tests/coords.html` `layout` `cell` `kin` `robots` `inform` `plc` `sweep` `udp` `ui` | Từng bộ riêng (hệ trục, bố cục, mô hình vật, động học, robot, INFORM, PLC, quét va chạm, UDP, giao diện) |
 
 Mỗi trang đặt `window.__TEST_RESULT__ = { passed, failed, failures }`. Kiểm console (F12) phải sạch khi chạy.
@@ -265,12 +302,13 @@ Mỗi trang đặt `window.__TEST_RESULT__ = { passed, failed, failures }`. Ki�
 index.html            khung trang + importmap + panel SCADA
 CHAY_HE_THONG.bat     khởi chạy nhanh trên Windows
 tools/serve.cjs       máy chủ tĩnh dự phòng (Node.js)
-css/                  theme.css · layout.css · components.css · pendant.css
+css/                  theme.css · layout.css · components.css · pendant.css · vision.css
 js/
   main.js             nối các lớp + vòng lặp (không chứa logic nghiệp vụ)
   config.js           ★ nguồn sự thật: tọa độ, kích thước, spec robot, UDP, timing
   utils/              coords (đổi hệ trục), math, rng (seed), eventBus, fixedStepper…
   kinematics/         FK/IK, quỹ đạo MOVJ/MOVL, giới hạn khớp (toán thuần)
+  vision/             thị giác (Model thuần): poseModel, calibration, cvProcessor, aiClassifier, pickPlanner, visionPipeline
   control/            PLC, ioMap, interlocks, YRC (+ userMotion), INFORM (parser/interpreter/motion/jbi/programs),
                       cellModel, zoneGuard, UDP mock (udpMock + udpProtocol), demo, sim
   control/teach/      Pendant, dạy & soạn job, TEST/PLAY (jobRunner, stepRun), xem trước (pathPlan),
@@ -278,7 +316,7 @@ js/
   scene/ robots/      mesh Three.js (chỉ đọc trạng thái từ control), kể cả ghostRobot + pathPreview
   ui/                 SCADA/HMI: các tab, thanh điều khiển, hud · ui/pendant/ cửa sổ Teach Pendant
 tests/                các trang test tự chạy
-CLAUDE.md  TASK.md    quy ước dự án và nhật ký 18 nhiệm vụ
+CLAUDE.md  TASK.md    quy ước dự án và nhật ký 21 nhiệm vụ
 ```
 
 Kiến trúc một chiều: `control` (Model) **không** import `scene`/`robots`/`ui`; View và UI chỉ đọc trạng thái. Nhờ vậy toàn bộ logic chạy được headless để kiểm thử.
